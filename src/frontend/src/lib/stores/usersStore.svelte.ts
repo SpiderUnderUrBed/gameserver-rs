@@ -1,4 +1,5 @@
 import { httpClient } from '../utils/http';
+import type { Filters } from './settingsStore.svelte';
 
 export interface UserPerm {
 	perm: string,
@@ -8,21 +9,35 @@ export interface UserPerm {
 export interface User {
 	username: string;
 	user_perms: UserPerm[];
+	user_type: string;
 }
 
-export interface UserSettings {
+export interface FullUser extends User {
+	settings: UserSettings;
+	timestamps: UserTimestamps;
+}
+
+export interface SyncableUserSettings {
 	enable_stats_on_homepage: boolean;
 	enable_nodes_on_homepage: boolean;
 	enable_console_entry_on: string;
 	show_server_console_running_dialog: string;
 }
 
-export const defaultUserSettings = (): UserSettings => ({
+export interface UserSettings extends SyncableUserSettings {
+	client_filters: Filters[];
+}
+
+export const defaultSyncableUserSettings = (): SyncableUserSettings => ({
 	enable_stats_on_homepage: false,
 	enable_nodes_on_homepage: false,
 	enable_console_entry_on: 'top',
-	show_server_console_running_dialog: 'all'
+	show_server_console_running_dialog: 'all',
 });
+
+export interface UserTimestamps {
+	settings_last_modified: null | string
+}
 
 export class UserStore {
 	public users = $state<User[]>([]);
@@ -59,11 +74,6 @@ export class UserStore {
 		}
 	}
 
-    // pub enable_stats_on_homepage: bool,
-    // pub enable_nodes_on_homepage: bool,
-    // pub enable_console_entry_on: String,
-    // pub show_server_console_running_dialog: String 
-
 	public async editUser(username: string, password?: string, user_perms?: UserPerm[], settings?: UserSettings) {
 		this.error = null;
 		try {
@@ -74,8 +84,8 @@ export class UserStore {
 						password: password || '', 
 						user: username, 
 						user_perms: user_perms || [], 
-						settings: settings ||  defaultUserSettings()
-					}
+						settings: settings ||  defaultSyncableUserSettings()
+					},
 				},
 				jwt: '',
 				require_auth: true
@@ -111,11 +121,23 @@ export class UserStore {
 		try {
 			const response = await httpClient
 				.post('/api/getuser', { json: { user: username } })
-				.json<{ user_perms: UserPerm[] }>();
-			return { username, user_perms: response.user_perms };
+				.json<{ user_perms: UserPerm[], user_type: string }>();
+			return { username, user_perms: response.user_perms, user_type: response.user_type };
 		} catch (err) {
 			console.error(err);
 			return null;
+		}
+	}
+
+	public async getOwnUser(): Promise<FullUser | undefined> {
+		try {
+			const response = await httpClient
+				.get('/api/user/me/full')
+				.json<FullUser>();
+			return response;
+		} catch (err) {
+			console.error(err);
+			return undefined;
 		}
 	}
 }

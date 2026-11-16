@@ -33,11 +33,19 @@
 			kind: 'none'
 		}],
 		force_sandbox: false,
-		disable_custom_servers: false
+		disable_custom_servers: false,
+		show_server_console_running_dialog: ''
 	})
 
+	let refreshSettings = async () => {
+        await store.getSettings().then((settings) => {
+            store.currentSettings = { ...store.currentSettings, ...settings } as Settings;
+        })
+		store.loadUserSettingsLocally(); 
+	}
+
 	onMount(async () => {
-		await store.refreshSettings();
+		await refreshSettings();
 		settings = await store.getSettings();
 		serverConsole.filters = settings?.client_filter;
 		await fetchServers();

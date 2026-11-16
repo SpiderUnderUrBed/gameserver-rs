@@ -149,7 +149,7 @@ enum MetadataTypes {
         providertype: String,
         location: String,
         sandbox: bool,
-        server_metadata: ServerMetadata,
+        server_metadata: Option<ServerMetadata>,
     },
     Filter(Filters),
     DeleteServer {
@@ -1666,7 +1666,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "minecraft".to_string(),
                 "".to_string(),
                 true,
-                ServerMetadata::default(),
+                None,
             ),
         );
         save_db(&db);
@@ -1879,7 +1879,7 @@ async fn create_server(
                                 true
                             }
                         },
-                        server_metadata: ServerMetadata::default(),
+                        server_metadata: None,
                     },
                 );
                 save_db(&db);

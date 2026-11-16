@@ -3,6 +3,7 @@
 
 import { message } from "valibot";
 import { httpClient } from "../utils/http";
+import type { UserSettings } from "./usersStore.svelte";
 
     // pub(crate) toggled_default_buttons: bool,
     // pub(crate) status_type: String,
@@ -32,9 +33,10 @@ export type Filters =
 
 export type FilterModifyStructure = { name: string } & Filters
 export interface GlobalSettings {
-    enable_statistics_on_home_page: boolean,
-    enable_nodes_on_home_page: boolean,
-    console_entry_on_top: boolean,
+    // show_server_console_running_dialog: string,
+    // enable_statistics_on_home_page: boolean,
+    // enable_nodes_on_home_page: boolean,
+    // console_entry_on_top: boolean,
     force_sandbox: boolean,
     disable_custom_servers: boolean,
     file_system_driver: FileSystemDriver,
@@ -46,85 +48,160 @@ export interface EphemeralSettings {
     lock: boolean,
 }
 
-export interface UserSettings {
-    client_filter: Filters[]
+export interface LocalUserSettings {
+    client_filter: Filters[],
 }
 
-export interface Settings extends GlobalSettings, EphemeralSettings, UserSettings {}
+export interface PersistentUserSettings {
+    show_server_console_running_dialog: string,
+    enable_statistics_on_home_page: boolean,
+    enable_nodes_on_home_page: boolean,
+    console_entry_on_top: boolean,
+}
+
+export interface Settings extends GlobalSettings, EphemeralSettings, LocalUserSettings, PersistentUserSettings {}
+
+const defaultSettings = (): Settings => ({
+    show_server_console_running_dialog: "all",
+    enable_statistics_on_home_page: false,
+    enable_nodes_on_home_page: false,
+    console_entry_on_top: false,
+    force_sandbox: false,
+    disable_custom_servers: false,
+    file_system_driver: { kind: "none" },
+    filter: { kind: "none" },
+    rcon_url: "",
+    rcon_password: "",
+    lock: false,
+    client_filter: [{ kind: "none" }],
+});
+
 
 export class SettingsStore {
-    public currentSettings = $state<Settings>();
+	refreshSettings() {
+		throw new Error('Method not implemented.');
+	}
+    public currentSettings = $state<Settings>(defaultSettings());
+    public lastModifiedTimestamp = $state<string | null>(); 
 
     async init(){
-        
+        // this.currentSettings = {
+		// 	enable_nodes_on_home_page: false,
+		// 	enable_statistics_on_home_page: false,
+		// 	show_server_console_running_dialog: "all",
+		// 	console_entry_on_top: false,
+		// 	force_sandbox: false,
+		// 	file_system_driver: { kind: "none" },
+		// 	filter: { kind: "none" },
+		// 	rcon_url: '',
+		// 	rcon_password: '',
+		// 	lock: false,
+		// 	client_filter: [{
+		// 		kind: 'none'
+		// 	}],
+		// 	disable_custom_servers: false
+        // }
     }
-    private async getGlobalSettings(): Promise<GlobalSettings | undefined> {
+
+    public async loadGlobalSettings(): Promise<GlobalSettings | undefined> {
         try {
             const response = await httpClient
                 .get('/api/getsettings')
                 .json<GlobalSettings>();
+            console.log("loading current settings");
+            this.currentSettings = { ...this.currentSettings, ...response };
             return response;
         } catch (e) {
             console.error(e);
         }
     }
 
-    public async refreshSettings() {
-        await this.getSettings().then((settings) => {
-            this.currentSettings = { ...this.currentSettings, ...settings } as Settings;
-            this.loadUserSettings(); 
-        })
-    }
-
     public async changeSettings(settings: Settings){
         this.currentSettings = settings;
+        this.lastModifiedTimestamp = new Date().toISOString();
     }
 
-    private toGlobalSettings({ lock, client_filter, ...global }: Settings): GlobalSettings {
-        return global;
-    }
-
+    // private getGlobalSettings(): GlobalSettings {
+    //     const { lock, client_filter, ...global } = this.currentSettings;
+    //     return global;
+    // }
 
 
     public async getSettings(): Promise<Settings | undefined> {
-        return this.getGlobalSettings().then((global_settings) => {
-            return { ...this.currentSettings, ...global_settings } as Settings;
-        });
+        // return this.getGlobalSettings().then((global_settings) => {
+        //     return { ...this.currentSettings, ...global_settings } as Settings;
+        // });
+        return this.currentSettings;
     }
-    private loadUserSettings() {
-        if (this.currentSettings != null) {
-            const stored = localStorage.getItem('client_filter');
-            this.currentSettings.client_filter = stored ? JSON.parse(stored) : [{ kind: "none" }];
-        }
+
+    public getLastLocalModifiedTimestamp(): string | null {
+        return this.lastModifiedTimestamp ?? null
     }
-    private storeUserSettings(){
+
+    private getBool(key: string, fallback = false): boolean {
+        const v = localStorage.getItem(key);
+        return v === null ? fallback : v === 'true';
+    }
+
+
+    public getUserSettingsLocally(): UserSettings {
+        const client_filters = localStorage.getItem('client_filter');
+        const console_entry = localStorage.getItem('enable_console_entry_on_top');
+        const dialog = localStorage.getItem('show_server_console_running_dialog');
+
+        return {
+            client_filters: client_filters ? JSON.parse(client_filters) : [{ kind: "none" }],
+            enable_stats_on_homepage: this.getBool('enable_stats_on_homepage'),
+            enable_nodes_on_homepage: this.getBool('enable_nodes_on_homepage'),
+            enable_console_entry_on: console_entry === 'bottom' ? 'bottom' : 'top',
+            show_server_console_running_dialog: dialog ?? 'all',
+        };
+    }
+
+    public loadUserSettingsLocally() {
+        let currentStoredSettings = this.getUserSettingsLocally();
+        this.currentSettings.client_filter = currentStoredSettings.client_filters
+        const settings_last_modified = localStorage.getItem('settings_last_modified');
+        this.lastModifiedTimestamp = settings_last_modified;
+        this.currentSettings.enable_statistics_on_home_page = currentStoredSettings.enable_stats_on_homepage;
+        this.currentSettings.enable_nodes_on_home_page = currentStoredSettings.enable_nodes_on_homepage;
+        this.currentSettings.console_entry_on_top = currentStoredSettings.enable_console_entry_on == "top";
+        this.currentSettings.show_server_console_running_dialog = currentStoredSettings.show_server_console_running_dialog;
+
+    }
+    public storeUserSettingsLocally(){
         localStorage.setItem('client_filter', JSON.stringify(this.currentSettings?.client_filter));
-    }
-    public async syncSettings(){
-        if (this.currentSettings) {
-            try {
-                this.storeUserSettings();
-                let global_settings = this.toGlobalSettings(this.currentSettings);
-                const response = await httpClient
-                    .post('/api/setsettings', {
-                        json: {
-                            message: {
-                                ...global_settings
-                            },
-                            type: "",
-                            authcode: ""
-                        }
-                    });
-                if (response.ok){
-                    console.log("response is ok");
-                    this.refreshSettings();
-                }
-                
-            } catch (err) {
-                console.error(err);
-            } 
+        localStorage.setItem('enable_stats_on_homepage', this.currentSettings?.enable_statistics_on_home_page ? "true" : "false");
+        localStorage.setItem('enable_nodes_on_homepage', this.currentSettings?.enable_nodes_on_home_page ? "true" : "false");
+        localStorage.setItem('enable_console_entry_on_top', this.currentSettings?.console_entry_on_top ? "top" : "bottom");
+        localStorage.setItem('show_server_console_running_dialog', this.currentSettings?.show_server_console_running_dialog as string);
+        if (this.lastModifiedTimestamp){
+            localStorage.setItem('settings_last_modified', this.lastModifiedTimestamp);
         }
     }
+    public async storeGlobalSettings(){
+        try {
+            const _ = await httpClient
+                .post('/api/setsettings', {
+                    json: {
+                        message: {
+                            force_sandbox: this.currentSettings.force_sandbox,
+                            disable_custom_servers: this.currentSettings.disable_custom_servers,
+                            file_system_driver: this.currentSettings.file_system_driver,
+                            filter: this.currentSettings.filter,
+                            rcon_url: this.currentSettings.rcon_url,
+                            rcon_password: this.currentSettings.rcon_password
+                        },
+                        type: "",
+                        authcode: ""
+                    }
+                });
+            
+        } catch (err) {
+            console.error(err);
+        } 
+    }
+
     public filterType(filter: Filters): FilterTypes {
         if (filter.kind != "terminal" && filter.kind != "duplicates"){
             return "server"

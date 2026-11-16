@@ -27,6 +27,11 @@ type ServerData = {
 	sandbox: boolean
 }
 
+type ConsoleData = {
+	console_active: boolean,
+	server_status: string
+}
+
 export interface GetCurrentNodeResponse {
 	nodename: string;
 	ip: string;
@@ -103,6 +108,14 @@ export class ServerConsoleState {
 			this.selectedServer = response.servername;
 		} catch (e) {
 			console.error(e);
+		}
+	}
+	public async consoleActive() : Promise<ConsoleData | undefined> {
+		try {
+			const resp = await httpClient.get(`/api/user/me/console`).json<ConsoleData>();
+			return resp;
+		} catch (err) {
+			return undefined;
 		}
 	}
 

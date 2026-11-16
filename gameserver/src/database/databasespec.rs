@@ -40,7 +40,7 @@ pub struct ServerIndex {
     pub(crate) provider: String,
     pub(crate) providertype: String,
     pub(crate) sandbox: bool,
-    pub(crate) server_metadata: ServerMetadata,
+    pub(crate) server_metadata: Option<ServerMetadata>,
 }
 
 impl ServerIndex {
@@ -49,7 +49,7 @@ impl ServerIndex {
         provider: String,
         providertype: String,
         sandbox: bool,
-        server_metadata: ServerMetadata,
+        server_metadata: Option<ServerMetadata>,
     ) -> ServerIndex {
         ServerIndex {
             location,

@@ -14,7 +14,10 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 
 use crate::docker::BuildImageRequest;
+use crate::frontend_types::FrontendConsoleInfoResponse;
 use crate::frontend_types::FrontendUserCreateRequest;
+use crate::frontend_types::FrontendUserResponse;
+use crate::frontend_types::FullFrontendUserResponse;
 use crate::frontend_types::{FrontendChangeNodeRequest, FrontendNodeCreateRequest};
 // use crate::filesystem::{execute_file_operation, FileOperations, TcpFileStream};
 // use crate::filesystem::{FsType, send_multipart_over_broadcast};
@@ -114,11 +117,10 @@ mod database;
 use database::database::JsonBackend;
 
 // Both database files and any more should have these structs
-use database::database::{databasespec::{RetrieveElement, ModifyElementData, User, Node, DatabaseError, Element, UserPerm, NodeTimestamps,
+use database::database::{databasespec::{RetrieveElement, ModifyElementData, User, Node, DatabaseError, Element, UserPerm, NodeTimestamps, UserTimestamps,
     NodesDatabase, UserDatabase, SettingsDatabase, ServerDatabase, ButtonsDatabase,IntergrationsDatabase, Button, Server, NodeEnabled, NodeType, Intergration, K8sType, Settings, Filters, ServerMetadata, K8sNode, UserSettings, UserType,
     resolve_database_error_into_statuscode
 }, Database};
-
 
 mod frontend_types;
 mod transport;
@@ -338,7 +340,7 @@ enum MetadataTypes {
         providertype: String,
         location: String,
         sandbox: bool,
-        server_metadata: ServerMetadata,
+        server_metadata: Option<ServerMetadata>,
     },
     Filter(Filters),
     DeleteServerFiles(bool),
@@ -673,6 +675,7 @@ async fn ensure_admin_user(database: Database) -> Result<(), Box<dyn Error + Sen
         }],
         user_type: UserType::Regular,
         settings: UserSettings::default(),
+        timestamps: UserTimestamps::default()
     };
 
     if enable_admin_user {
@@ -920,7 +923,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let database_conn_result = database.ensure_database_conn().await;
 
-    ensure_admin_user(database.clone()).await;
+    let _ = ensure_admin_user(database.clone()).await;
 
     if let Err(err) = database_conn_result {
         println!("{}", err);
@@ -1153,6 +1156,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/signin", post(sign_in))
         .route("/api/signout", delete(sign_out))
         .route("/api/user/me", get(user_me))
+        .route("/api/user/me/full", get(user_me_full))
+        .route("/api/user/me/console", get(user_me_console))
         .route("/api/createuser", post(create_user))
         .route("/api/deleteuser", post(delete_user))
         .route("/api/setlock", post(set_lock))
@@ -2522,7 +2527,8 @@ async fn oidc_login_initiate(
             password_hash: None,
             user_perms, 
             user_type: UserType::Odic, 
-            settings
+            settings,
+            timestamps: UserTimestamps::default()
         };
 
         if claims.additional_claims().persist {
@@ -2891,14 +2897,8 @@ pub async fn start_server(
         println!("process does not exist");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    //let _ = state.server_check_event.send(ServerCheckEvent::Add(retrieved_server.servername));
 
-
-
-    let current_process = (*current_process_lock.load_full()).clone();
-    if current_process.console_interface.active(){
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
+    let current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
 
     let mut start_server_request = StartServerRequest {
         interface: current_process.console_interface
@@ -3298,7 +3298,9 @@ async fn create_user(
         user_perms: request.user_perms,
         user_type: UserType::Regular,
         settings: UserSettings::default(),
+        timestamps: UserTimestamps::default()
     };
+
     let result = state
         .database
         .create_user_in_db(user)
@@ -3306,6 +3308,7 @@ async fn create_user(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     Ok(result?)
 }
+
 // edits the user data in the db
 async fn edit_user(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
@@ -3319,9 +3322,48 @@ async fn edit_user(
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
 
+    let Element::User { password, user, user_perms, settings } = request.element else {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.into_response()); 
+    };
+
+    let old_user: User = match state
+        .database
+        .get_user_from_database(&user)
+        .await {
+            Ok(Some(user)) => user,
+            Ok(_) => return Err(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        };
+
+    let settings_last_modified = {
+        if old_user.settings != settings {
+            Some(chrono::offset::Utc::now())
+        } else {
+            old_user.timestamps.settings_last_modified
+        }
+    };
+
+    let password_hash = {
+        if password.is_empty(){
+            old_user.password_hash
+        } else {
+            Some(bcrypt::hash(password, bcrypt::DEFAULT_COST)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?)
+        }
+    };
+
+    let new_user = User {
+        username: user,
+        password_hash,
+        user_perms,
+        user_type: UserType::Unknown,
+        timestamps: UserTimestamps { settings_last_modified },
+        settings,
+    };
+
     let result = state
         .database
-        .edit_user_in_db(request)
+        .edit_user_in_db(new_user)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     Ok(result)
@@ -3432,6 +3474,71 @@ async fn get_server(
     Ok(Json(result))
 }
 
+
+#[axum::debug_handler]
+async fn user_me(auth_session: AuthSession) -> impl IntoResponse {
+    match auth_session.user {
+        Some(user) => Json(FrontendUserResponse {
+            username: user.username,
+        })
+        .into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[axum::debug_handler]
+async fn user_me_full(auth_session: AuthSession, State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+    match auth_session.user {
+        Some(session_user) => {
+            match state.database.get_user_from_database(&session_user.username).await {
+                Ok(user_option) => {
+                    match user_option {
+                        Some(user) => {
+                            Json(
+                                FullFrontendUserResponse { 
+                                    username: user.username, 
+                                    user_perms: user.user_perms, 
+                                    settings: user.settings,
+                                    timestamps: user.timestamps
+                                }
+                            ).into_response()
+                        },
+                        None => return StatusCode::NOT_FOUND.into_response()                     
+                    }
+                }
+                Err(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                },
+            }
+        },
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[axum::debug_handler]
+async fn user_me_console(session: tower_sessions::Session, State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+
+    let current_process_lock;
+    if let Ok(process) = get_current_process(session, &state).await {
+        current_process_lock = process;
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let current_process = current_process_lock.load();
+    
+    let server_state_request = ServerStateRequest { };
+    let Ok(status) = server_state_request.node_transport(&state).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    Json(FrontendConsoleInfoResponse { 
+        console_active: current_process.console_interface.active(), 
+        server_status: status 
+    }).into_response()
+}
+
 // get the user from the db
 async fn get_user(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
@@ -3445,13 +3552,24 @@ async fn get_user(
         return Err(StatusCode::UNAUTHORIZED.into_response());
     }
 
-    let result = state
+    let user_option = state
         .database
         .get_user_from_database(&request.element)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         .unwrap();
-    Ok(Json(result))
+    let Some(user) = user_option else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    Ok(Json(
+        FullFrontendUserResponse {
+            username: user.username,
+            user_perms: user.user_perms,
+            settings: user.settings,
+            timestamps: user.timestamps
+        }
+    ))
 }
 
 // delegate user delection to the DB and returns with relevent status code
@@ -3480,14 +3598,7 @@ async fn delete_user(
     Ok(result)
 }
 
-// Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
-// samba server and etc
-async fn capabilities(State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
-    let state = arc_state.load();
-    let mut capabilities: Vec<String> = vec![];
-    capabilities.push("all".to_string());
-    Json(capabilities).into_response()
-}
+
 
 // a list of users is returned, like alot of other routes, I need to add permissions, and check against those permissions to see if a user
 // can see all the other users, it will delegate the retrival to the database and pass it in as a ApiCalls
@@ -3509,12 +3620,20 @@ async fn users(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // TODO: use FullFrontendUserResponse 
     Ok(Json(List {
         list: ApiCalls::UserDataList(users),
     }))
 }
 
-
+// Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
+// samba server and etc
+async fn capabilities(State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+    let mut capabilities: Vec<String> = vec![];
+    capabilities.push("all".to_string());
+    Json(capabilities).into_response()
+}
 
 #[axum::debug_handler]
 async fn change_node(
@@ -3661,6 +3780,9 @@ pub struct Claims {
     pub iat: usize,
     pub user: String,
     pub user_perms: Vec<UserPerm>,
+    pub settings: UserSettings,
+    pub user_type: UserType,
+    pub timestamps: UserTimestamps
 }
 
 // Our custom backend, which only hash a list of users
@@ -3692,7 +3814,15 @@ impl AuthnBackend for Backend {
         &self,
         token: Self::Credentials,
     ) -> Result<Option<Self::User>, Self::Error> {
-        let user = resolve_jwt(&token).ok().map(|data| User {username:data.claims.user,password_hash:None,user_perms:data.claims.user_perms, user_type: todo!(), settings: todo!() });
+        let user = resolve_jwt(&token).ok().map(|data| 
+            User { 
+                username: data.claims.user, 
+                password_hash: None,
+                user_perms: data.claims.user_perms, 
+                user_type: data.claims.user_type, 
+                settings: data.claims.settings,
+                timestamps: data.claims.timestamps
+            });
         Ok(user)
     }
 
@@ -3793,7 +3923,8 @@ async fn sign_in(
         password_hash: None,
         user_perms: user.user_perms,
         user_type: user.user_type,
-        settings: user.settings
+        settings: user.settings,
+        timestamps: user.timestamps
     };
 
     if let Err(e) = auth_session.login(&user).await {
@@ -3808,22 +3939,6 @@ async fn sign_in(
         }),
     )
         .into_response())
-}
-
-#[derive(serde::Serialize)]
-struct UserResponse {
-    username: String,
-}
-
-#[axum::debug_handler]
-async fn user_me(auth_session: AuthSession) -> impl IntoResponse {
-    match auth_session.user {
-        Some(user) => Json(UserResponse {
-            username: user.username,
-        })
-        .into_response(),
-        None => StatusCode::UNAUTHORIZED.into_response(),
-    }
 }
 
 // Simple way to check if the passwords correct with bycrypt, considering the hash and normal password
@@ -4232,7 +4347,8 @@ mod tests {
                     password_hash: Some(password_hash), 
                     user_perms: vec![],
                     user_type: UserType::Regular, 
-                    settings: UserSettings::default() 
+                    settings: UserSettings::default(),
+                    timestamps: UserTimestamps::default()
                 };
 
                 let _ = database.create_user_in_db(user).await.expect("Failed");
@@ -4259,7 +4375,8 @@ mod tests {
                             scope: "all".to_string(),
                         }],
                     user_type: UserType::Regular, 
-                    settings: UserSettings::default() 
+                    settings: UserSettings::default(),
+                    timestamps: UserTimestamps::default()
                 };
 
                 let _ = database.create_user_in_db(user).await;
@@ -4286,7 +4403,7 @@ mod tests {
                 database.clear_db().await.expect("Failed to clear DB");
 
                 let password_hash = bcrypt::hash("ddd".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
-                let user = User { username: "kk".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default() };
+                let user = User { username: "kk".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
 
                 let create_user_result = database.create_user_in_db(user).await;
                 assert!(create_user_result.is_ok());
@@ -4300,8 +4417,8 @@ mod tests {
 
                 let password_hash = bcrypt::hash("test".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
 
-                let user_a = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default() };
-                let user_b = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default() };
+                let user_a = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
+                let user_b = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
 
                 let _ = database.create_user_in_db(user_a).await;
                 let result_b = database.create_user_in_db(user_b).await;
@@ -4390,15 +4507,15 @@ mod tests {
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Node {
+                        node: Some(Node {
                             nodename: "test".to_string(),
                             ip: "127.0.0.1:8080".to_string(),
                             node_enabled: NodeEnabled::Unknown,
                             nodetype: NodeType::Custom(None),
                             k8s_type: K8sType::Unknown,
                             timestamps: NodeTimestamps::default()
-                        },
-                        server_metadata: ServerMetadata::default(),
+                        }),
+                        server_metadata: Some(ServerMetadata::default()),
                     }),
                     jwt: "".to_string(),
                     require_auth: false,
@@ -4427,15 +4544,15 @@ mod tests {
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Node {
+                        node: Some(Node {
                             nodename: "test".to_string(),
                             ip: "127.0.0.1:8080".to_string(),
                             node_enabled: NodeEnabled::Unknown,
                             nodetype: NodeType::Custom(None),
                             k8s_type: K8sType::Unknown,
                             timestamps: NodeTimestamps::default()
-                        },
-                        server_metadata: ServerMetadata::default(),
+                        }),
+                        server_metadata: Some(ServerMetadata::default()),
                     }),
                     jwt: "".to_string(),
                     require_auth: false,

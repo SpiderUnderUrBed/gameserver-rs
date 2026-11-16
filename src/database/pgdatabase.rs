@@ -65,6 +65,7 @@ impl Database {
                 enable_nodes_on_homepage    BOOLEAN,
                 enable_console_entry_on     TEXT,
                 show_server_console_running_dialog  TEXT, 
+                settings_last_modified  TIMESTAMPTZ NULL,
                 created_at    TIMESTAMPTZ DEFAULT now(),
                 updated_at    TIMESTAMPTZ DEFAULT now()
             );
@@ -190,77 +191,44 @@ impl UserDatabase for Database {
         Ok(users)
     }
     
-    async fn edit_user_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::User { password, user, user_perms, settings } = &element.element {
-            if password.is_empty() {
-                match sqlx::query(
-                    r#"
-                    UPDATE users
-                    SET user_perms = $1,
-                        enable_stats_on_homepage = $2,
-                        enable_nodes_on_homepage = $3,
-                        enable_console_entry_on = $4,
-                        show_server_console_running_dialog = $5,
-                        updated_at = NOW()
-                    WHERE username = $6
-                    "#
-                )
-                .bind(
-                    user_perms
-                        .iter()
-                        .map(|p| p.to_string())
-                        .collect::<Vec<String>>()
-                )
-                .bind(settings.enable_stats_on_homepage)
-                .bind(settings.enable_nodes_on_homepage)
-                .bind(settings.enable_console_entry_on.clone())
-                .bind(settings.show_server_console_running_dialog.clone())
-                .bind(&user)
-                .execute(&self.connection)
-                .await {
-                    Ok(_result) => {},
-                    Err(e) => {
-                        return Err(Box::new(e));
-                    }
-                }
-            } else {
-                let password_hash = match bcrypt::hash(password, bcrypt::DEFAULT_COST) {
-                    Ok(hash) => hash,
-                    Err(e) => {
-                        return Err(Box::new(e));
-                    }
-                };
-
-                match sqlx::query(
-                    r#"
-                    UPDATE users
-                    SET password_hash = $1,
-                        user_perms = $2,
-                        updated_at = NOW()
-                    WHERE username = $3
-                    "#
-                )
-                .bind(&password_hash)
-                .bind(
-                    user_perms
-                        .iter()
-                        .map(|p| p.to_string())
-                        .collect::<Vec<String>>()
-                )
-                .bind(&user)
-                .execute(&self.connection)
-                .await {
-                    Ok(_result) => {},
-                    Err(e) => {
-                        return Err(Box::new(e));
-                    }
-                }
+    async fn edit_user_in_db(&self, user: User) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
+        match sqlx::query(
+            r#"
+            UPDATE users
+            SET user_perms = $1,
+                password_hash = $2,
+                enable_stats_on_homepage = $3,
+                enable_nodes_on_homepage = $4,
+                enable_console_entry_on = $5,
+                show_server_console_running_dialog = $6,
+                settings_last_modified = $7,
+                updated_at = NOW()
+            WHERE username = $8
+            "#
+        )
+        .bind(
+            user.user_perms
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<String>>()
+        )
+        .bind(user.password_hash)
+        .bind(user.settings.enable_stats_on_homepage)
+        .bind(user.settings.enable_nodes_on_homepage)
+        .bind(user.settings.enable_console_entry_on.clone())
+        .bind(user.settings.show_server_console_running_dialog.clone())
+        .bind(user.timestamps.settings_last_modified)
+        .bind(&user.username)
+        .execute(&self.connection)
+        .await {
+            Ok(_) => {
+                
+            },
+            Err(e) => {
+                return Err(Box::new(e));
             }
-
-            Ok(StatusCode::CREATED)
-        } else {
-            Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)))
         }
+        Ok(StatusCode::CREATED)
     }
 
     async fn create_user_in_db(&self, user: User) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
@@ -624,9 +592,6 @@ impl SettingsDatabase for Database {
         .bind(&settings.rcon_password)
         .bind(&settings.filter)
         .bind(&settings.file_system_driver)
-        .bind(&settings.enable_statistics_on_home_page)
-        .bind(&settings.enable_nodes_on_home_page)
-        .bind(&settings.console_entry_on_top)
         .bind(&settings.force_sandbox)
         .bind(&settings.disable_custom_servers)
         .execute(&self.connection)

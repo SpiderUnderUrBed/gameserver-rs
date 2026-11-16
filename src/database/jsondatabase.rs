@@ -309,18 +309,11 @@ impl UserDatabase for Database {
     async fn create_user_in_db(&self, user: User) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
         let mut database = self.get_database().await?;
 
-        // if password.is_empty() || database.users.iter().any(|db_user| db_user.username == user){
-        //     return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
-        // } else {
-        let final_user = User {
-            username: user.username,
-            password_hash: user.password_hash,
-            user_perms: user.user_perms,
-            settings: user.settings,
-            user_type: user.user_type,
-        };
-        database.users.push(final_user.clone());
-        //}
+        if database.users.iter().any(|db_user| db_user.username == user.username){
+            return Ok(StatusCode::FOUND);
+        }
+
+        database.users.push(user);
     
         let _ = self.write_database(database).await;  
         Ok(StatusCode::CREATED)
@@ -347,23 +340,14 @@ impl UserDatabase for Database {
         let _ = self.write_database(database).await;
         Ok(StatusCode::CREATED)
     }
-    async fn edit_user_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::User { password, user, user_perms, settings } = element.element {
-            let mut database = self.get_database().await?;
-            if let Some(db_user) = database.users.iter_mut().find(|db_user| db_user.username == user) {
-                if !password.is_empty() {
-                    db_user.password_hash = bcrypt::hash(password.clone(), bcrypt::DEFAULT_COST).ok();
-                }
-                db_user.user_perms = user_perms.clone();
-                db_user.username = user.clone();
-                db_user.settings = settings.clone();
-            }
-
-            let _ = self.write_database(database).await;
-            Ok(StatusCode::CREATED)
-        } else {
-            Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)))
+    async fn edit_user_in_db(&self, user: User) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
+        let mut database = self.get_database().await?;
+        if let Some(db_user) = database.users.iter_mut().find(|db_user| db_user.username == user.username) {
+            *db_user = user;
         }
+
+        let _ = self.write_database(database).await;
+        Ok(StatusCode::CREATED)
     }
 }
 

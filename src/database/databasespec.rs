@@ -112,9 +112,6 @@ pub struct Settings {
     //pub(crate) driver: String,
     pub(crate) filter: Filters,
     pub(crate) file_system_driver: FileSystemDrivers,
-    pub(crate) enable_statistics_on_home_page: bool,
-    pub(crate) enable_nodes_on_home_page: bool,
-    pub(crate) console_entry_on_top: bool,
     pub(crate) force_sandbox: bool,
     pub(crate) disable_custom_servers: bool,
 }
@@ -128,10 +125,6 @@ impl Default for Settings {
             rcon_url: "localhost:25575".to_string(),
             rcon_password: "testing".to_string(),
             filter: Filters::None,
-            //driver: "".to_string(),
-            enable_statistics_on_home_page: false,
-            enable_nodes_on_home_page: false,
-            console_entry_on_top: true,
             force_sandbox: false,
             disable_custom_servers: false,
             file_system_driver: FileSystemDrivers::None,
@@ -378,7 +371,7 @@ impl fmt::Display for UserPerm {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[cfg_attr(any(feature = "full-stack", feature = "database"), derive(sqlx::FromRow))]
 pub struct UserSettings {
     pub enable_stats_on_homepage: bool,
@@ -397,6 +390,13 @@ impl Default for UserSettings {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[cfg_attr(any(feature = "full-stack", feature = "database"), derive(sqlx::FromRow))]
+pub struct UserTimestamps {
+    pub settings_last_modified: Option<DateTime<Utc>>
+}
+
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(any(feature = "full-stack", feature = "database"), derive(sqlx::Type))]
 #[cfg_attr(
@@ -405,7 +405,8 @@ impl Default for UserSettings {
 )]
 pub enum UserType {
     Odic,
-    Regular
+    Regular,
+    Unknown
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -414,6 +415,7 @@ pub struct User {
     pub password_hash: Option<String>,
     pub user_perms: Vec<UserPerm>,
     pub user_type: UserType,
+    pub timestamps: UserTimestamps,
     pub settings: UserSettings
 }
 
@@ -439,8 +441,9 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for User {
 
         let settings = <UserSettings as sqlx::FromRow<_>>::from_row(row)?;
         let user_type: UserType = row.try_get("user_type")?;
+        let timestamps = <UserTimestamps as sqlx::FromRow<_>>::from_row(row)?;
 
-        Ok(User { username, password_hash, user_perms, settings, user_type })
+        Ok(User { username, password_hash, user_perms, settings, user_type, timestamps })
     }
 }
 
@@ -523,11 +526,11 @@ pub struct Server {
     pub provider: String,
     pub providertype: String,
     pub location: String,
-    #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
-    pub node: Node,
     pub sandbox: bool,
     #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
-    pub server_metadata: ServerMetadata,
+    pub node: Option<Node>,
+    #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
+    pub server_metadata: Option<ServerMetadata>,
 }
 
 #[cfg(any(feature = "full-stack", feature = "docker", feature = "database"))]
@@ -572,7 +575,7 @@ pub trait UserDatabase {
     ) -> Result<StatusCode, Box<dyn Error + Send + Sync>>;
     async fn edit_user_in_db(
         &self,
-        user: ModifyElementData,
+        user: User,
     ) -> Result<StatusCode, Box<dyn Error + Send + Sync>>;
 }
 
