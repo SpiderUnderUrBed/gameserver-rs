@@ -602,9 +602,9 @@ pub struct ServerProcesses {
     observing_users: Arc<AtomicUsize>,
     // console_in: Option<UnboundedSender<Vec<u8>>>,
     // console_out: Option<ConsoleStdout>,
+    change_console_event: Arc<Notify>,
     console_interface: ConsoleInterface,
     poll_server_event: Arc<Notify>,
-    server_start_event: Arc<Notify>,
     rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
     // polling_active: bool,
     status_method: watch::Sender<StatusMethod>,
@@ -2162,9 +2162,9 @@ async fn ensure_server_process_from_servername(state: &AppState, servername: Str
             logging_status: logging_status_tx,
             logger: None,
             observing_users: Arc::new(AtomicUsize::new(0)),
+            change_console_event: Arc::new(Notify::new()),
             console_interface: ConsoleInterface::default(),
             poll_server_event: Arc::new(Notify::new()),
-            server_start_event: Arc::new(Notify::new()),
             rcon_connection: None,
             status_method,
             status: ServerStatus::Unknown,
@@ -2195,7 +2195,6 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     }
     let inner_current_user = current_user.clone();
     
-    // let state = arc_state.load();
     let lock = state.lock.clone();
 
     let (server_out_tx, mut server_out_rx) = mpsc::channel::<ConsoleData>(32);
@@ -2219,6 +2218,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
         .server_change_event
         .clone();
 
+    let inner_server_change_event = server_change_event.clone();
+
     let inner_start_reader_task = start_reader_task.clone();
 
     let console_in = Arc::new(RwLock::new(None));
@@ -2229,8 +2230,11 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let current_server_name_lock = Arc::new(RwLock::new(None));
     let inner_server_name = current_server_name_lock.clone();
-    tokio::spawn(async move {
 
+    let console_change_event_lock = Arc::new(RwLock::new(None));
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+
+    tokio::spawn(async move {
         loop {
             let current_observing_process;
             let current_observing_process_option = &inner_current_user
@@ -2241,7 +2245,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
             if let Some(process) = current_observing_process_option {
                 current_observing_process = process
             } else {
-                let _ = server_change_event
+                let _ = inner_server_change_event
                     .notified()
                     .await;
                 continue;
@@ -2255,6 +2259,10 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 let inner_console_in = inner_console_in.clone();
                 let inner_console_out = inner_console_out.clone();
                 let inner_server_name = current_server_name_lock.clone();
+                
+                let change_console_event = process.load().change_console_event.clone();
+
+                *inner_console_change_event_lock.write().await = Some(change_console_event.clone());
 
                 let inner_process_guard = (*process.load_full()).clone();
                 drop(process);
@@ -2279,13 +2287,14 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 drop(state);
                 
                 tokio::select! {
-                    _ = server_change_event.notified() => {},
+                    _ = change_console_event.notified() => {},
+                    _ = inner_server_change_event.notified() => {},
                     _ = inner_process_guard.console_interface.closed() => {
                     }
                 }
             } else {
                 drop(state);
-                let _ = server_change_event.notified().await;
+                let _ = inner_server_change_event.notified().await;
             }
         }
 
@@ -2293,47 +2302,90 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let inner_start_reader_task = start_reader_task.clone();
     let inner_server_out_tx = server_out_tx.clone();
+    let inner_server_change_event = server_change_event.clone();
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+
     tokio::spawn(async move {
-        inner_start_reader_task.notified().await;
-        let mut console_out_binding = console_out.write().await;
-        let console_out = console_out_binding.as_mut().unwrap();
         loop {
-            while let Some(data) = console_out.recv().await {
-                let _ = inner_server_out_tx.send(data).await;
-            }
-        }
-    });
+            inner_start_reader_task.notified().await;
+            let mut console_out_binding = console_out.write().await;
+            let console_out = console_out_binding.as_mut().unwrap();
 
-    // Main receive loop
-    tokio::spawn(async move {
-        let inner_start_reader_task = start_reader_task.clone();
-        let inner_console_in = console_in.clone();
-    // loop {
-        inner_start_reader_task.notified().await;
-        let servername = inner_server_name.read().await.clone().unwrap();
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event = console_change_event_guard.as_ref().unwrap();
 
-        if let Some(sender) = &*inner_console_in.read().await {
-            while let Some(Ok(message)) = receiver.next().await {
-                if lock.load(Ordering::SeqCst) == false {
-                    if let Message::Text(utf8_bytes) = message {  
-                        let msg = ConsoleData {
-                            authcode: "0".to_string(),
-                            data: utf8_bytes.as_str().to_string(),
-                            server: servername.clone(),
-                            channel: "stdin".to_string(),
-                            message: "console".to_string(),
-                        };
-                        let _ = sender.send(msg);
+            loop {
+                tokio::select! {
+                    _ = console_change_event.notified() => {
+                        break;
+                    }
+                    _ = inner_server_change_event.notified() => {
+                        break;
+                    },
+                    res = console_out.recv() => {
+                        if let Some(data) = res {
+                            let _ = inner_server_out_tx.send(data).await;
+                        } else {
+                            break;
+                        }
                     }
                 }
             }
-            println!("[Conn {}] DISCONNECTED", conn_id);
-        } else {
-            println!("no console in");
+        }
+    });
+
+    let inner_server_change_event = server_change_event.clone();
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+
+    // Main receive loop
+    tokio::spawn(async move {
+        loop {
+            let inner_start_reader_task = start_reader_task.clone();
+            let inner_console_in = console_in.clone();
+            
+            inner_start_reader_task.notified().await;
+            let servername = inner_server_name.read().await.clone().unwrap();
+
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event = console_change_event_guard.as_ref().unwrap();
+
+            if let Some(sender) = &*inner_console_in.read().await {
+                loop {
+                    tokio::select! {
+                        _ = console_change_event.notified() => {
+                            break;
+                        }
+                        _ = inner_server_change_event.notified() => {
+                            break;
+                        },
+                        res = receiver.next() => {
+                            if let Some(Ok(message)) = res {
+                                if lock.load(Ordering::SeqCst) == false {
+                                    if let Message::Text(utf8_bytes) = message {  
+                                        let msg = ConsoleData {
+                                            authcode: "0".to_string(),
+                                            data: utf8_bytes.as_str().to_string(),
+                                            server: servername.clone(),
+                                            channel: "stdin".to_string(),
+                                            message: "console".to_string(),
+                                        };
+                                        let _ = sender.send(msg);
+                                    }
+                                }
+                            } else {
+                                println!("[Conn {}] DISCONNECTED", conn_id);
+                                break;
+                                // break 'reader_task
+                            }
+                        }
+                    }
+                }
+            } else {
+                println!("no console in");
+            }
         }
     });
     std::future::pending::<()>().await;
-        println!("at the end of handle socket");
 }
 
 async fn authorize(
@@ -2959,12 +3011,12 @@ pub async fn start_server(
     };
 
     let mut current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
-    println!("[start_server] cloned current process");
 
     if current_process.console_interface.is_blocked(){
         println!("console interface is blocked, remaking");
         current_process.console_interface = ConsoleInterface::default();
         current_process_lock.store(current_process.clone().into());
+        current_process.change_console_event.notify_waiters();
         // let _ = state.server_check_event.send(ServerCheckEvent::Remove(current_process.name.clone()));
     }
 
@@ -2981,8 +3033,7 @@ pub async fn start_server(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response()
         };
     
-    let res = state.server_check_event.send(ServerCheckEvent::Add(current_process.name));
-    println!("{:#?}", res);
+    let _ = state.server_check_event.send(ServerCheckEvent::Add(current_process.name));
 
     let arc_current_user; 
     if let Ok(user) = ensure_current_user(session.clone(), &state).await {
@@ -2992,8 +3043,6 @@ pub async fn start_server(
     }
     let connection_status = arc_current_user.write().await.connection_status.clone();
     let _ = connection_status.send(ConnectionStatus::Connected);
-
-    current_process.server_start_event.notify_waiters();
 
     StatusCode::CREATED.into_response()
 }
