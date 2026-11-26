@@ -549,7 +549,7 @@ impl Into<CommonStatus> for ServerStatus {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Intention {
     Stopping,
     Netrual,
@@ -569,7 +569,7 @@ pub struct UserClient {
     // listen_server_event: Arc<watch::Sender<ListenServerEvent>>,
     server_change_event: Arc<Notify>,
     // server_connection: Option<broadcast::Sender<String>>,
-    cached_status_type: (watch::Sender<String>, watch::Receiver<String>),
+    // cached_status_type: (watch::Sender<String>, watch::Receiver<String>),
     connection_status: watch::Sender<ConnectionStatus>
 }
 pub trait Logger {
@@ -596,6 +596,7 @@ pub enum StatusMethod {
 
 #[derive(Clone)]
 pub struct ServerProcesses {
+    name: String,
     logging_status: watch::Sender<LoggingStatus>,
     logger: Option<Arc<Box<dyn Logger + Send + Sync>>>,
     observing_users: Arc<AtomicUsize>,
@@ -605,7 +606,6 @@ pub struct ServerProcesses {
     poll_server_event: Arc<Notify>,
     server_start_event: Arc<Notify>,
     rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
-    current_server: Option<Server>,
     // polling_active: bool,
     status_method: watch::Sender<StatusMethod>,
     status: ServerStatus,
@@ -613,7 +613,7 @@ pub struct ServerProcesses {
     // user_polling_event: watch::Sender<UserPollingEvent>
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum ServerCheckEvent {
     Add(String),
     Remove(String),
@@ -693,16 +693,20 @@ async fn spawn_server_background_tasks(
     tokio::spawn(async move {
         // let inner_arc_state = arc_state.clone();
         let server_check_event = arc_state.load().server_check_event.clone();
+        let mut server_check_event_rx = server_check_event.subscribe();
+        let pending_process_status_events_lock: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         loop {
             let current_server_check_event = (*server_check_event.borrow()).clone();
             if let ServerCheckEvent::Add(new_server) = current_server_check_event {
+                if let Ok(mut pending_process_status_events) = pending_process_status_events_lock.try_lock() {
+                    pending_process_status_events.push(new_server.clone());
+                }
 
                 let _ = server_check_event.send(ServerCheckEvent::None);
                 let inner_server_check_event = server_check_event.clone();
                 let inner_server_check_event_rx = server_check_event.subscribe().clone();
                 let inner_arc_state = arc_state.clone();
                 let state = arc_state.load();
-
 
                 let process_guard = state.server_processes.get(&new_server).unwrap();
                 let mut console_interface = process_guard.load().console_interface.clone();
@@ -711,20 +715,22 @@ async fn spawn_server_background_tasks(
                     let _ = console_interface.spawn(inner_arc_state).await;
                 });
 
-
+                let inner_pending_process_status_events = pending_process_status_events_lock.clone();
                 let inner_arc_state = arc_state.clone();
                 tokio::spawn(async move {
                     'server_status_task: loop {
                         let inner_arc_state = inner_arc_state.clone();
                         let state = inner_arc_state.load();
-                        let process_guard = state.server_processes.get(&new_server).unwrap();
+                        let process_guard = state.server_processes.get(&new_server).unwrap().clone();
                         let status_method = &process_guard.load().status_method.clone();
                         let mut status_method_rx = status_method.subscribe();
                         if matches!(*status_method.borrow(), StatusMethod::Poll) {
-                            let mut interval = tokio::time::interval(Duration::from_millis(10000));
+                            let mut interval = tokio::time::interval(Duration::from_secs(10));
                             loop {
-                                let server_state_request = ServerStateRequest { };
-                                if let Ok(status) = server_state_request.node_transport(&state).await{
+                                let server_state_request = ServerStateRequest { 
+                                    timeout: true
+                                };
+                                if let Ok(status) = server_state_request.node_transport(&state).await {
                                     if process_guard.load().status != status {
                                         let mut updated_process = (*process_guard.load_full()).clone();
                                         updated_process.status = status;
@@ -734,15 +740,30 @@ async fn spawn_server_background_tasks(
                                 if !matches!(*status_method.borrow(), StatusMethod::Poll){
                                     break;
                                 }
-                                if let ServerCheckEvent::Remove(server) = &*inner_server_check_event_rx.borrow() {
+
+                                let server_check_event = inner_server_check_event_rx.borrow().clone();
+                                if let ServerCheckEvent::Remove(ref server) = server_check_event {
                                     if new_server == *server {
                                         break 'server_status_task;
+                                    }
+                                }
+                                if let ServerCheckEvent::Add(server) = server_check_event {
+                                    if new_server == *server {
+                                        if let Ok(mut pending_servers) = inner_pending_process_status_events.try_lock() {
+                                            if pending_servers.contains(&new_server){
+                                                pending_servers.retain(|s| *s != new_server);
+                                                let _ = inner_server_check_event.send_replace(ServerCheckEvent::None);
+                                            } else {
+                                                break 'server_status_task;
+                                            }
+                                        }
                                     }
                                 }
                                 let process = process_guard.load();
                                 if matches!(*process.intention.borrow(), Intention::Stopping){
                                     if matches!(process.status, ServerStatus::Down){
                                         process.intention.send_replace(Intention::Netrual);
+                                        drop(process);
                                         let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
                                         break 'server_status_task;
                                     } 
@@ -751,6 +772,7 @@ async fn spawn_server_background_tasks(
                             }
                         } else if matches!(*status_method.borrow(), StatusMethod::OnUpdate){
                             let mut server_state_request = ServerStateRequest {
+                                timeout: false
                             };
                             if let Ok(mut rx) = server_state_request.stream_transport(inner_arc_state.clone()).await {
                                 // let inner_process_guard = process_guard.clone();
@@ -762,9 +784,21 @@ async fn spawn_server_background_tasks(
                                         inner_process.status = status;
                                         process_guard.store(Arc::new(inner_process));
                                     }   
-                                    if let ServerCheckEvent::Remove(server) = &*inner_server_check_event_rx.borrow() {
+                                    let server_check_event = inner_server_check_event_rx.borrow().clone();
+                                    if let ServerCheckEvent::Remove(ref server) = server_check_event {
                                         if new_server == *server {
                                             break 'server_status_task;
+                                        }
+                                    }
+                                    if let ServerCheckEvent::Add(server) = server_check_event {
+                                        if new_server == *server {
+                                            let mut pending_servers = inner_pending_process_status_events.lock().await;
+                                            if pending_servers.contains(&new_server){
+                                                pending_servers.retain(|s| *s != new_server);
+                                                let _ = inner_server_check_event.send_replace(ServerCheckEvent::None);
+                                            } else {
+                                                break 'server_status_task;
+                                            }
                                         }
                                     }
                                     let process = process_guard.load();
@@ -800,15 +834,19 @@ async fn spawn_server_background_tasks(
                     }
                 });
             }
-            if let ServerCheckEvent::Remove(server) = &*server_check_event.borrow() {
+            let current_server_check_event = server_check_event.borrow().clone();
+            if let ServerCheckEvent::Remove(ref server) = current_server_check_event {
                 let state = arc_state.load();
-                let Some((_, process)) = state.server_processes.remove(server) else {
-                    let _ = server_check_event.send(ServerCheckEvent::None);
-                    continue;
-                };
-                process.load().console_interface.close();
+                match state.server_processes.remove(server) {
+                    Some((_, process)) => {
+                        process.load().console_interface.close();
+                    }
+                    None => {
+                        println!("remove: {server} not in map")
+                    },
+                }
             }
-            if let ServerCheckEvent::Clear = &*server_check_event.borrow() {
+            if let ServerCheckEvent::Clear = current_server_check_event {
                 let state = arc_state.load();
                 let mut server_processes: Vec<_> = state.server_processes
                     .iter()
@@ -819,7 +857,7 @@ async fn spawn_server_background_tasks(
                 };
                 server_processes.clear();
             }
-            let _ = server_check_event.subscribe().changed().await;
+            let _ = server_check_event_rx.changed().await;
         }
     });
 }
@@ -1081,7 +1119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 
     let multifaceted_state: Arc<ArcSwap<AppState>> = Arc::new(ArcSwap::new(Arc::new(state)));
-    let _ = load_settings(None, multifaceted_state.clone()).await;
+    // let _ = load_settings(None, multifaceted_state.clone()).await;
 
     // CORS are currently very permissive
     let cors = CorsLayer::new()
@@ -1125,7 +1163,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/fileoperations", post(file_operations))
         .route("/api/statistics", get(statistics))
         .route("/api/getsettings", get(get_settings))
-        .route("/api/awaitserverstatus", get(ongoing_server_status))
+        .route("/api/awaitstatus/{*wildcard}", get(ongoing_server_status))
         .route("/api/intergrations", get(get_integrations))
         .route("/api/getcurrentnode", get(fetch_current_node))
         .route("/api/ping", post(ping))
@@ -1425,11 +1463,11 @@ pub async fn stop_server(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
+        current_process_guard.load().intention.send_replace(Intention::Stopping);
+        drop(current_process_guard);
         
         let stop_server_request = StopServerRequest {};
         let _ = stop_server_request.node_transport(&state).await;
-
-        current_process_guard.load().intention.send_replace(Intention::Stopping);
         
         // let _ = state.server_check_event.send(ServerCheckEvent::Add(server.servername));
 
@@ -2001,7 +2039,7 @@ async fn ensure_current_user(session: tower_sessions::Session, state: &AppState)
         let (connection_status_tx, _) = watch::channel(ConnectionStatus::None);
         let user: UserClient = UserClient {
             current_observing_process: None,
-            cached_status_type: watch::channel(String::new()),
+            // cached_status_type: watch::channel(String::new()),
             open_websockets: Arc::new(AtomicUsize::new(0)),
             server_change_event: Arc::new(Notify::new()),
             connection_status: connection_status_tx,
@@ -2046,6 +2084,10 @@ async fn get_current_process(session: tower_sessions::Session, state: &AppState)
     
     let current_process_guard;
     if let Some(process) = state.server_processes.get(&current_observing_process){
+        // if matches!(process.load().intention.borrow().clone(), Intention::Stopping){
+        //     println!("got a process which is stopping");
+        //     return Err("Stopping".into())
+        // } 
         current_process_guard = process;
     } else {
         return Err("Could not find the current observed process in processes".into())
@@ -2106,8 +2148,9 @@ async fn set_process_for_user(session: tower_sessions::Session, servername: Stri
 
     Ok(())
 }
-async fn ensure_server_process(state: &AppState, server: Server) -> Arc<ArcSwap<ServerProcesses>> {
-    if let Some(server_process) = state.server_processes.get(&server.servername){
+
+async fn ensure_server_process_from_servername(state: &AppState, servername: String) -> Arc<ArcSwap<ServerProcesses>> {
+    if let Some(server_process) = state.server_processes.get(&servername){
         server_process.clone()
     } else {
         // let (user_polling_tx, _) = watch::channel(UserPollingEvent::None);
@@ -2115,6 +2158,7 @@ async fn ensure_server_process(state: &AppState, server: Server) -> Arc<ArcSwap<
         let (server_intention_tx, _) = watch::channel(Intention::Netrual);
         let status_method = watch::channel(StatusMethod::Poll).0;
         let server_process = Arc::new(ArcSwap::new(Arc::new(ServerProcesses {
+            name: servername.clone(),
             logging_status: logging_status_tx,
             logger: None,
             observing_users: Arc::new(AtomicUsize::new(0)),
@@ -2122,14 +2166,13 @@ async fn ensure_server_process(state: &AppState, server: Server) -> Arc<ArcSwap<
             poll_server_event: Arc::new(Notify::new()),
             server_start_event: Arc::new(Notify::new()),
             rcon_connection: None,
-            current_server: Some(server.clone()),
             status_method,
             status: ServerStatus::Unknown,
             intention: server_intention_tx
             // user_polling_event: user_polling_tx,
         })));
-        state.server_processes.insert(server.servername.clone(), server_process.clone());
-        let _ = state.server_check_event.send(ServerCheckEvent::Add(server.servername));
+        state.server_processes.insert(servername.clone(), server_process.clone());
+        let _ = state.server_check_event.send(ServerCheckEvent::Add(servername));
         server_process
     }
 }
@@ -2142,7 +2185,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let (mut sender, mut receiver) = socket.split();
 
-
+    
     let state = arc_state.load();
     let current_user;
     if let Ok(user) = ensure_current_user(session, &state).await {
@@ -2159,7 +2202,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     tokio::spawn(async move {
         while let Some(msg) = server_out_rx.recv().await {
             if let Err(e) = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await {
-                println!("{:#?}", e);
+                println!("Error with sending to websocket: {:#?}", e);
                 break;
             }
         }
@@ -2176,7 +2219,6 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
         .server_change_event
         .clone();
 
-    // let inner_listen_server_event = listen_server_event.clone();
     let inner_start_reader_task = start_reader_task.clone();
 
     let console_in = Arc::new(RwLock::new(None));
@@ -2214,26 +2256,37 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 let inner_console_out = inner_console_out.clone();
                 let inner_server_name = current_server_name_lock.clone();
 
+                let inner_process_guard = (*process.load_full()).clone();
+                drop(process);
+
                 tokio::spawn(async move {
                     loop {
                         let mut inner_process_guard = (*inner_process.load_full()).clone();
-                        *inner_server_name.write().await = Some(inner_process_guard.current_server.as_ref().unwrap().servername.clone());
+                        *inner_server_name.write().await = Some(inner_process_guard.name.clone());
                         if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
                             *inner_console_out.write().await = Some(console_out);
                             *inner_console_in.write().await = Some(console_in.clone());
                             inner_start_reader_task.notify_waiters();
+                            inner_process.store(Arc::new(inner_process_guard));
+                            break;
                         } else {
                             inner_process_guard.console_interface.activate().await;
+                            inner_process.store(Arc::new(inner_process_guard));
                             continue;
                         }
-                        inner_process.store(Arc::new(inner_process_guard));
                     }
                 });
+                drop(state);
+                
+                tokio::select! {
+                    _ = server_change_event.notified() => {},
+                    _ = inner_process_guard.console_interface.closed() => {
+                    }
+                }
+            } else {
+                drop(state);
+                let _ = server_change_event.notified().await;
             }
-            drop(state);
-            let _ = server_change_event
-                .notified()
-                .await;
         }
 
     });
@@ -2252,8 +2305,9 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     });
 
     // Main receive loop
-    let inner_start_reader_task = start_reader_task.clone();
-    let inner_console_in = console_in.clone();
+    tokio::spawn(async move {
+        let inner_start_reader_task = start_reader_task.clone();
+        let inner_console_in = console_in.clone();
     // loop {
         inner_start_reader_task.notified().await;
         let servername = inner_server_name.read().await.clone().unwrap();
@@ -2277,6 +2331,9 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
         } else {
             println!("no console in");
         }
+    });
+    std::future::pending::<()>().await;
+        println!("at the end of handle socket");
 }
 
 async fn authorize(
@@ -2551,34 +2608,34 @@ async fn oidc_login_initiate(
     }
 }
 
-async fn load_settings(
-    session_option: Option<tower_sessions::Session>,
-    arc_state: Arc<ArcSwap<AppState>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let state = arc_state.load();
+// async fn load_settings(
+//     session_option: Option<tower_sessions::Session>,
+//     arc_state: Arc<ArcSwap<AppState>>,
+// ) -> Result<(), Box<dyn Error + Send + Sync>> {
+//     let state = arc_state.load();
 
-    let settings = match state.database.get_settings().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Err(Box::<dyn Error + Send + Sync>::from(
-                "Failed to load settings from database",
-            ));
-        }
-    };
+//     let settings = match state.database.get_settings().await {
+//         Ok(s) => s,
+//         Err(_) => {
+//             return Err(Box::<dyn Error + Send + Sync>::from(
+//                 "Failed to load settings from database",
+//             ));
+//         }
+//     };
 
-    if let Some(session) = session_option {
-        let current_user_lock;
-        if let Ok(user) = ensure_current_user(session, &state).await {
-            current_user_lock = user;
-        } else {
-            return Ok(())
-        }
-        let current_user = current_user_lock.read().await;
-        let _ = current_user.cached_status_type.0.send(settings.status_type);
-    }
+//     if let Some(session) = session_option {
+//         let current_user_lock;
+//         if let Ok(user) = ensure_current_user(session, &state).await {
+//             current_user_lock = user;
+//         } else {
+//             return Ok(())
+//         }
+//         // let current_user = current_user_lock.read().await;
+//         // let _ = current_user.cached_status_type.0.send(settings.status_type);
+//     }
     
-    Ok(())
-}
+//     Ok(())
+// }
 
 // Because with user perms I am thinking of restricting what settings that can be changed based on user perms
 // Instead of submitting a entire new settings feild, you send a list of values you want to change
@@ -2627,7 +2684,7 @@ async fn set_settings(
         _ => {}
     };
     drop(state);
-    let _ = load_settings(Some(session), arc_state.clone()).await;
+    // let _ = load_settings(Some(session), arc_state.clone()).await;
     if has_created {
         let _ = notify_node_of_settings(arc_state, Some(settings)).await;
         Ok(StatusCode::CREATED.into_response())
@@ -2702,47 +2759,39 @@ async fn statistics(
 
 async fn ongoing_server_status(
     session: tower_sessions::Session,
+    axum::extract::Path(status_type): axum::extract::Path<String>,
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let interval = interval(Duration::from_secs(3));
-    // let state_clone = arc_state.clone();
-    let state = arc_state.load();
-
-    let current_user_lock;
-    if let Ok(user) = ensure_current_user(session.clone(), &state).await {
-        current_user_lock = user;
-    } else {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    let current_user = current_user_lock.read().await;
-    let cached_status_type = current_user.cached_status_type.1.clone();
-
 
     let updates = stream::unfold(
         (interval, arc_state),
         move |(mut interval, arc_state)| {
-        let inner_cached_status_type = cached_status_type.clone();
         let inner_session = session.clone();
+        let inner_status_type = status_type.clone();
+
         async move {
             interval.tick().await;
             let status = 'status: {
-                let status_type = inner_cached_status_type.borrow().to_string();
-                if status_type.is_empty() || status_type == "server-keyword" {
+                if inner_status_type.is_empty() || inner_status_type == "server-keyword" {
                     let state = arc_state.load();
                     // state.current_node.enabled.clone()
                     ServerStatus::Unknown
-                } else if status_type == "server-process" {
+                } else if inner_status_type == "server-process" {
                     let state = arc_state.load();
-                    let Ok(process) = get_current_process(inner_session, &state).await else {
+                    let Ok(process) = get_current_process(inner_session.clone(), &state).await else {
+                        if let Ok(Some(_)) = get_current_observing_process(inner_session, &state).await {
+                             break 'status ServerStatus::Down;
+                        } 
                         break 'status ServerStatus::Unknown;
                     };
                     process.load().poll_server_event.notify_waiters();
                     process.load().status.clone()
-                } else if status_type == "node" {
+                } else if inner_status_type == "node" {
                     let state = arc_state.load();
                     // state.conn_status.clone()
                     ServerStatus::Unknown
-                } else if status_type == "manual-click" {
+                } else if inner_status_type == "manual-click" {
                     ServerStatus::Unknown
                 } else {
                     ServerStatus::Unknown
@@ -2892,17 +2941,38 @@ pub async fn start_server(
     if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    
-    let Ok(current_process_lock) = get_current_process(session.clone(), &state).await else {
-        println!("process does not exist");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    let current_process_lock = match get_current_process(session.clone(), &state).await {
+        Ok(process) => {
+            process
+        }
+        Err(_) => {
+            let Ok(Some(servername)) = get_current_observing_process(session.clone(), &state).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            };
+
+            let process = ensure_server_process_from_servername(&state, servername.clone()).await;
+            if set_process_for_user(session.clone(), servername, &state).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            };
+            process
+        }
     };
 
-    let current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
+    let mut current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
+    println!("[start_server] cloned current process");
+
+    if current_process.console_interface.is_blocked(){
+        println!("console interface is blocked, remaking");
+        current_process.console_interface = ConsoleInterface::default();
+        current_process_lock.store(current_process.clone().into());
+        // let _ = state.server_check_event.send(ServerCheckEvent::Remove(current_process.name.clone()));
+    }
 
     let mut start_server_request = StartServerRequest {
         interface: current_process.console_interface
     };
+
+    let _ = current_process.intention.send_replace(Intention::Starting);
     
     let Ok(_) = start_server_request
         .stream_transport(arc_state.clone())
@@ -2910,6 +2980,9 @@ pub async fn start_server(
         else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response()
         };
+    
+    let res = state.server_check_event.send(ServerCheckEvent::Add(current_process.name));
+    println!("{:#?}", res);
 
     let arc_current_user; 
     if let Ok(user) = ensure_current_user(session.clone(), &state).await {
@@ -2917,7 +2990,6 @@ pub async fn start_server(
     } else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    
     let connection_status = arc_current_user.write().await.connection_status.clone();
     let _ = connection_status.send(ConnectionStatus::Connected);
 
@@ -2925,7 +2997,6 @@ pub async fn start_server(
 
     StatusCode::CREATED.into_response()
 }
-
 
 async fn add_server(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
@@ -2989,7 +3060,7 @@ async fn add_server(
             server.sandbox.clone()
         }
     };
-    let server_process_lock = ensure_server_process(&state, server.clone())
+    let server_process_lock = ensure_server_process_from_servername(&state, server.servername.clone())
         .await;
     let server_process = (*server_process_lock.load_full()).clone();
 
@@ -3394,7 +3465,7 @@ async fn set_server(
             return StatusCode::NOT_FOUND
         };
 
-        let _ = ensure_server_process(&state, retrieved_server.clone()).await;
+        let _ = ensure_server_process_from_servername(&state, retrieved_server.servername.clone()).await;
         if set_process_for_user(session.clone(), retrieved_server.servername.clone(), &state).await.is_err() {
             return StatusCode::INTERNAL_SERVER_ERROR
         };
@@ -3420,7 +3491,9 @@ async fn set_server(
         state.server_check_event.send_replace(ServerCheckEvent::Add(retrieved_server.servername));
   
 
-        let server_state_request = ServerStateRequest {};
+        let server_state_request = ServerStateRequest {
+            timeout: true
+        };
         let Ok(status) = server_state_request.node_transport(&state).await else {
             return StatusCode::INTERNAL_SERVER_ERROR
         };
@@ -3528,7 +3601,7 @@ async fn user_me_console(session: tower_sessions::Session, State(arc_state): Sta
     }
     let current_process = current_process_lock.load();
     
-    let server_state_request = ServerStateRequest { };
+    let server_state_request = ServerStateRequest { timeout: true };
     let Ok(status) = server_state_request.node_transport(&state).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

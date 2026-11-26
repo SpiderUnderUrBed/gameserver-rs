@@ -1,12 +1,12 @@
 import { metadata, object, unknown } from 'valibot';
 import { httpClient } from '../utils/http';
-import { get, writable } from 'svelte/store';
+import { get, writable, type Writable } from 'svelte/store';
 import type { Filters } from './settingsStore.svelte';
 import type { Filter } from '@lucide/svelte';
 
 //export const statusStore = writable<('manual', 'server'), ('up' | 'down' | 'unknown')>(('manual'), ('unknown'));
 export const statusStore = writable<'up' | 'down' | 'unknown'>('unknown');
-export const statusType = writable<'node-status' | 'server-keyword' | 'server-process' | 'manual-click'>('manual-click');
+export const statusType = writable<'node-status' | 'server-keyword' | 'server-process' | 'manual-click'>('server-process');
 
 export type ServerStatusMode = 'node' | 'server-keyword' | 'server-process';
 
@@ -27,7 +27,7 @@ type ServerData = {
 	sandbox: boolean
 }
 
-type ConsoleData = {
+export type ConsoleData = {
 	console_active: boolean,
 	server_status: string
 }
@@ -81,7 +81,7 @@ export class ServerConsoleState {
 		this.fetchIntegrations();
 		this.loadTopmostButtons();
 		this.connectWebSocket();
-		this.updateStatus('up', false);
+		this.updateStatus();
 
 		scrollHeight.subscribe(([height, scrollpos]) => {
 			//if (height - scrollpos < 400){
@@ -337,20 +337,31 @@ export class ServerConsoleState {
 		});
 	}
 
-	public async updateStatus(status: 'up' | 'down' | 'unknown', awaitFlag: boolean) {
-		if (get(statusType) == "manual-click") {
-			console.log(get(statusType));
-			statusStore.set(status);
-		}
-
+	public async getStatusEvent(status_type: 'node-status' | 'server-keyword' | 'server-process'): Promise<Writable<"up" | "down" | "unknown">> {
+		const store = writable<"up" | "down" | "unknown">("unknown");
+	
 		try {
-			const source = new EventSource(`/api/awaitserverstatus`);
+			const source = new EventSource(`/api/awaitstatus/${status_type}`);
 			source.onmessage = (event) => {
 				const data = event.data || 'unknown';
-				if (get(statusType) != "manual-click") {
-					statusStore.set(data);
-				}
-				//this.addConsoleEntry({ type: 'output', text: `[STATUS] ${data}` });
+				store.set(data);
+			};
+			source.onerror = () => {
+				source.close();
+			};
+		} catch (err) {
+			console.error('Error with the status event', err);
+		}
+
+		return store;
+	}
+
+	public async updateStatus() {
+		try {
+			const source = new EventSource(`/api/awaitstatus/${get(statusType)}`);
+			source.onmessage = (event) => {
+				const data = event.data || 'unknown';
+				statusStore.set(data);
 			};
 			source.onerror = () => {
 				source.close();
@@ -381,7 +392,7 @@ export class ServerConsoleState {
 	}
 
 	public async startServer() {
-		await this.updateStatus('up', true);
+		await this.updateStatus();
 		try {
 			await httpClient.post(`/api/startserver`, {
 				json: {}
@@ -396,7 +407,7 @@ export class ServerConsoleState {
 	}
 
 	public async stopServer() {
-		await this.updateStatus('down', true);
+		await this.updateStatus();
 		try {
 			await httpClient.post(`/api/stopserver`, {
 				json: {}

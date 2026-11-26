@@ -18,6 +18,7 @@
 	let fileSystemDriver = $state<FileSystemDriver | undefined>();
 	let forceSandbox = $state<boolean>();
 	let disableCustomServers = $state<boolean>();
+	let statusType = $state<string>();
 
 	let lock = $state<boolean | undefined> (false);
 	let currentClientFilters = $state<Filters[]>(
@@ -121,7 +122,8 @@
 			client_filter: currentClientFilters ?? [{
 				kind: 'none'
 			}],
-			disable_custom_servers: disableCustomServers ?? false
+			disable_custom_servers: disableCustomServers ?? false,
+			status_type: statusType ?? 'server-process'
 		}
 
 		settingsStore.changeSettings(newSettings)
@@ -148,7 +150,8 @@
 				client_filter: currentClientFilters ?? [{
 					kind: 'none'
 				}],
-				disable_custom_servers: disableCustomServers ?? false
+				disable_custom_servers: disableCustomServers ?? false,
+				status_type: statusType ?? 'server-process'
 			}
 			// TODO: try and impliment setting priority sync, or consider if i even want it
 			// if (user?.timestamps.settings_last_modified != null) {

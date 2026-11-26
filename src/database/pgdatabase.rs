@@ -65,6 +65,7 @@ impl Database {
                 enable_nodes_on_homepage    BOOLEAN,
                 enable_console_entry_on     TEXT,
                 show_server_console_running_dialog  TEXT, 
+                status_type                 VARCHAR DEFAULT '',
                 settings_last_modified  TIMESTAMPTZ NULL,
                 created_at    TIMESTAMPTZ DEFAULT now(),
                 updated_at    TIMESTAMPTZ DEFAULT now()
@@ -118,7 +119,6 @@ impl Database {
             CREATE TABLE IF NOT EXISTS settings (
                 id                             SERIAL PRIMARY KEY,
                 toggled_default_buttons        BOOLEAN NOT NULL DEFAULT false,
-                status_type                    VARCHAR DEFAULT '',
                 enabled_rcon                   BOOLEAN NOT NULL DEFAULT true,
                 rcon_url                       VARCHAR DEFAULT 'localhost:25575',
                 rcon_password                  VARCHAR DEFAULT 'testing',
@@ -201,9 +201,10 @@ impl UserDatabase for Database {
                 enable_nodes_on_homepage = $4,
                 enable_console_entry_on = $5,
                 show_server_console_running_dialog = $6,
-                settings_last_modified = $7,
+                status_type = $7,
+                settings_last_modified = $8,
                 updated_at = NOW()
-            WHERE username = $8
+            WHERE username = $9
             "#
         )
         .bind(
@@ -217,6 +218,7 @@ impl UserDatabase for Database {
         .bind(user.settings.enable_nodes_on_homepage)
         .bind(user.settings.enable_console_entry_on.clone())
         .bind(user.settings.show_server_console_running_dialog.clone())
+        .bind(user.settings.status_type.clone())
         .bind(user.timestamps.settings_last_modified)
         .bind(&user.username)
         .execute(&self.connection)
@@ -232,7 +234,7 @@ impl UserDatabase for Database {
     }
 
     async fn create_user_in_db(&self, user: User) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        let _final_user = sqlx::query_as::<_, User>("INSERT INTO users (username, password_hash, user_perms, user_type, enable_stats_on_homepage, enable_nodes_on_homepage, enable_console_entry_on, show_server_console_running_dialog) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *")
+        let _final_user = sqlx::query_as::<_, User>("INSERT INTO users (username, password_hash, user_perms, user_type, enable_stats_on_homepage, enable_nodes_on_homepage, enable_console_entry_on, show_server_console_running_dialog, status_type) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *")
             .bind(user.username)
             .bind(user.password_hash)
             .bind(
@@ -246,6 +248,7 @@ impl UserDatabase for Database {
             .bind(user.settings.enable_nodes_on_homepage)
             .bind(user.settings.enable_console_entry_on)
             .bind(user.settings.show_server_console_running_dialog)
+            .bind(user.settings.status_type)
             .fetch_one(&self.connection)
             .await?;
 
@@ -571,22 +574,20 @@ impl SettingsDatabase for Database {
             r#"
             UPDATE settings 
             SET toggled_default_buttons        = $1,
-                status_type                    = $2,
-                enabled_rcon                   = $3,
-                rcon_url                       = $4,
-                rcon_password                  = $5,
-                filter                         = $6,
-                file_system_driver             = $7,
-                enable_statistics_on_home_page = $8,
-                enable_nodes_on_home_page      = $9,
-                console_entry_on_top           = $10,
-                force_sandbox                  = $11,
-                disable_custom_servers         = $12,
+                enabled_rcon                   = $2,
+                rcon_url                       = $3,
+                rcon_password                  = $4,
+                filter                         = $5,
+                file_system_driver             = $6,
+                enable_statistics_on_home_page = $7,
+                enable_nodes_on_home_page      = $8,
+                console_entry_on_top           = $9,
+                force_sandbox                  = $10,
+                disable_custom_servers         = $11,
                 updated_at                     = NOW()
             "#
         )
         .bind(&settings.toggled_default_buttons)
-        .bind(&settings.status_type)
         .bind(&settings.enabled_rcon)
         .bind(&settings.rcon_url)
         .bind(&settings.rcon_password)

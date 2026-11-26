@@ -11,7 +11,9 @@ use general_networked_filesystem::wrapper::FileSystemHandler;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
+use tokio::process::Child;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use std::convert::TryFrom;
 use std::path::Path;
 use std::pin::Pin;
@@ -512,10 +514,15 @@ enum ProcessErrors {
     IOError(std::io::Error),
     Timeout,
 }
+pub struct ProcessHandle {
+    pub child: Child,
+    pub stdout_handle: Option<JoinHandle<()>>,
+    pub stderr_handle: Option<JoinHandle<()>>,
+}
 
 // runs a command and forwards the output of the command to the given channel, which in this case would be back to
 // the main server
-async fn run_command_live_output(
+async fn spawn_command_live_output(
     state: &AppState,
     cmd: Command,
     sandbox: bool,
@@ -524,10 +531,8 @@ async fn run_command_live_output(
     name: String,
     label: String,
     arc_senders: Arc<DashMap<String, mpsc::UnboundedSender<String>>>,
-    stdin_arc: Option<Arc<Mutex<Option<ChildStdin>>>>,
-    timeout: Option<u64>,
     status: Option<Arc<AtomicBool>>,
-) -> Result<(), ProcessErrors> {
+) -> Result<ProcessHandle, ProcessErrors> {
     let db = state.db.lock().await;
     let current_filter = db.filter.clone();
     save_db(&db);
@@ -547,14 +552,12 @@ async fn run_command_live_output(
     process_hook(state, provider, sandbox, Some(location), &mut tokio_cmd);
     let mut child = tokio_cmd.spawn().map_err(ProcessErrors::IOError)?;
 
-    if let Some(stdin_slot) = stdin_arc {
-        let child_stdin = child.stdin.take();
-        *stdin_slot.lock().await = child_stdin;
-    }
+    let stderr = child.stderr.take();
+    let stdout = child.stdout.take();
 
     let current_filter_clone = current_filter.clone();
     let stdout_last_updated_clone = state.last_updated.clone();
-    let stdout_handle = if let Some(stdout) = child.stdout.take() {
+    let stdout_handle = if let Some(stdout) = stdout {
         // let senders = senders.clone();
         let lbl = label.clone();
         let inner_name = name.clone();
@@ -596,7 +599,7 @@ async fn run_command_live_output(
     };
 
     let stderr_last_updated_clone = state.last_updated.clone();
-    let stderr_handle = if let Some(stderr) = child.stderr.take() {
+    let stderr_handle = if let Some(stderr) = stderr {
         let arc_inner_senders = arc_senders.clone();
         let lbl = label.clone();
         // let inner_name = name.clone();
@@ -635,10 +638,22 @@ async fn run_command_live_output(
     } else {
         None
     };
+
     if let Some(ref status) = status {
         status.store(true, Ordering::SeqCst);
     }
 
+    Ok(ProcessHandle {
+        stdout_handle,
+        stderr_handle,
+        child
+    })
+}
+async fn wait_for_command_live_output_end(
+    timeout: Option<u64>,
+    status: Option<Arc<AtomicBool>>,
+    mut handle: ProcessHandle
+) -> Result<(), ProcessErrors>{
     let sleep_fut = async {
         match timeout {
             Some(t) => sleep(Duration::new(t, 0)).await,
@@ -649,19 +664,19 @@ async fn run_command_live_output(
 
     loop {
         tokio::select! {
-            _ = child.wait() => {
+            _ = handle.child.wait() => {
                 break;
             }
             _ = sleep_fut => {
-                child.kill().await.map_err(ProcessErrors::IOError)?;
+                handle.child.kill().await.map_err(ProcessErrors::IOError)?;
                 if let Some(ref status) = status {
                     status.store(false, Ordering::SeqCst);
                 }
                 println!("Timed out, flushing whats left..");
-                if let Some(h) = stdout_handle {
+                if let Some(h) = handle.stdout_handle {
                     let _ = h.await;
                 }
-                if let Some(h) = stderr_handle {
+                if let Some(h) = handle.stderr_handle {
                     let _ = h.await;
                 }
                 println!("timeout flush has completed");
@@ -676,16 +691,42 @@ async fn run_command_live_output(
 
     println!("Post-hook process exited");
     // TODO: have it tell the main server that it exited
-    if let Some(h) = stdout_handle {
+    if let Some(h) = handle.stdout_handle {
         let _ = h.await;
     }
-    if let Some(h) = stderr_handle {
+    if let Some(h) = handle.stderr_handle {
         let _ = h.await;
     }
     println!("Post-hook output fully flushed");
-
     Ok(())
 }
+
+async fn run_command_live_output(
+    state: &AppState,
+    cmd: Command,
+    sandbox: bool,
+    location: String,
+    provider: ProviderConfig,
+    name: String,
+    label: String,
+    arc_senders: Arc<DashMap<String, mpsc::UnboundedSender<String>>>,
+    // child_arc: Option<Arc<Mutex<Option<Child>>>>,
+    timeout: Option<u64>,
+    status: Option<Arc<AtomicBool>>,
+) -> Result<(), ProcessErrors>{
+    match spawn_command_live_output(state, cmd, sandbox, location, provider, name, label, arc_senders, status.clone()).await {
+        Ok(handle) => {
+            wait_for_command_live_output_end(
+                timeout,
+                status,
+                handle
+            ).await;
+            Ok(())
+        },
+        Err(e) => return Err(e),
+    }
+}
+
 // Custom metadata for file, not its actual metadata, as it might not be relevent for my file tree
 // sandboxing, and determining all of a folders children was listed
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -842,26 +883,24 @@ pub async fn create_server_handler(
 
     Ok(StreamResponse::new(stream))
 }
+
 pub async fn start_server_handler(
     state: &Arc<AppState>,
     _req: StartServerRequest,
     _addr: String,
 ) -> Result<StreamResponse<String>, ErrorResponse> {
     let process = ensure_server_process(&state.clone()).await;
-    let stdin_ref = &process.stdin_ref;
+    let stdin_ref = process.stdin_ref.clone();
     // let cmd_tx = process.cmd_tx.lock().await.clone();
     let proxy_tx = process.proxy_tx.clone();
 
     let (tx, rx) = mpsc::unbounded_channel();
     process.proxy_tx.insert(_addr, tx);
 
-    {
-        let stdin_guard = stdin_ref.lock().await;
-        if stdin_guard.is_some() {
+    if process.active.load(Ordering::SeqCst){
             return Err(ErrorResponse {
                 error: "Server is already running. Use 'stop_server' first.".into()
             });
-        }
     }
     if let Some(current_server) = state.current_server.lock().await.clone() {
         // let provider =
@@ -893,6 +932,7 @@ pub async fn start_server_handler(
                 None
             }
         };
+
         let provider_object = {
             if let Some(ProviderTypes::Object(object)) = convert_provider(
                 state.clone(),
@@ -909,6 +949,7 @@ pub async fn start_server_handler(
                 None
             }
         };
+
         if let Some((_, provider_platform)) = provider_object {
             let provider_game_option = pick_platform(provider_platform).map(|config| {
                 let provider_game: ProviderGame = config.into();
@@ -986,7 +1027,7 @@ pub async fn start_server_handler(
                     let status = process.active.clone();
                     let inner_process = process.clone();
                     tokio::spawn(async move {
-                        let result = run_command_live_output(
+                        if let Ok(mut handle) = spawn_command_live_output(
                             &arc_state_for_stdin,
                             cmd,
                             sandbox,
@@ -995,33 +1036,24 @@ pub async fn start_server_handler(
                             current_server.clone(),
                             "Server".into(),
                             proxy_tx,
-                            Some(stdin_clone.clone()),
-                            None,
-                            Some(status),
+                            // Some(stdin_clone.clone()),
+                            Some(status.clone()),
                         )
-                        .await;
-                        {
-                            let mut stdin_guard = stdin_clone.lock().await;
-                            *stdin_guard = None;
-                        }
-                        match result {
-                            Ok(_) => {
-                                let (cmd_tx, cmd_rx) = mpsc::channel::<String>(10_000);
-                                // *inner_process.cmd_tx.lock().await = Some(Arc::new(cmd_tx));
-                                // *inner_process.cmd_rx.lock().await = Some(cmd_rx);
-                                inner_process.active.store(false, Ordering::SeqCst);
-                                // return Err(ErrorResponse {
-                                //     error: "Server process ended".into()
-                                // });
-                            },
-                            Err(e) => if let ProcessErrors::IOError(error) = e {
-                                // return Err(ErrorResponse {
-                                //     error: format!("Server process failed: {}", error)
-                                // });
-                            },
+                        .await {
+                            *stdin_ref.lock().await = handle.child.stdin.take();
+                            let result = wait_for_command_live_output_end(None, Some(status), handle).await;
+                            {
+                                let mut stdin_guard = stdin_clone.lock().await;
+                                *stdin_guard = None;
+                            }
+                            match result {
+                                Ok(_) => {
+                                    inner_process.active.store(false, Ordering::SeqCst);
+                                },
+                                Err(_) => {},
+                            }
                         }
                     });
-                    //println!("will say server started");
                 } else {
                     return Err(ErrorResponse {
                         error: "No start command available for this provider".into()
@@ -1032,10 +1064,11 @@ pub async fn start_server_handler(
                     error: "Server is already running. Use 'stop_server' first.".into()
                 });
             }
-        }
-    }
+        } 
+    } 
     let stream = unfold(rx, |mut rx| async {
-        rx.recv().await.map(|value| (value, rx))
+        let value = rx.recv().await;
+        value.map(|value| (value, rx))
     });
     Ok(StreamResponse::new(stream))
 }
@@ -1974,7 +2007,6 @@ async fn create_server(
                             servername.clone(),
                             "Pre-hook".into(),
                             process.proxy_tx.clone(),
-                            None,
                             Some(60000),
                             None,
                         )
@@ -1997,7 +2029,6 @@ async fn create_server(
                             servername.clone(),
                             "Install".into(),
                             process.proxy_tx.clone(),
-                            None,
                             Some(60000),
                             None,
                         )
@@ -2021,7 +2052,6 @@ async fn create_server(
                             servername.clone(),
                             "Post-hook".into(),
                             process.proxy_tx.clone(),
-                            None,
                             Some(60000),
                             None,
                         )

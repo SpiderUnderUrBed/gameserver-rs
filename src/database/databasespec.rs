@@ -105,7 +105,6 @@ pub enum FileSystemDrivers {
 )]
 pub struct Settings {
     pub(crate) toggled_default_buttons: bool,
-    pub(crate) status_type: String,
     pub(crate) enabled_rcon: bool,
     pub(crate) rcon_url: String,
     pub(crate) rcon_password: String,
@@ -120,7 +119,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             toggled_default_buttons: Default::default(),
-            status_type: Default::default(),
             enabled_rcon: true,
             rcon_url: "localhost:25575".to_string(),
             rcon_password: "testing".to_string(),
@@ -377,7 +375,8 @@ pub struct UserSettings {
     pub enable_stats_on_homepage: bool,
     pub enable_nodes_on_homepage: bool,
     pub enable_console_entry_on: String,
-    pub show_server_console_running_dialog: String 
+    pub show_server_console_running_dialog: String,
+    pub status_type: String
 }
 impl Default for UserSettings {
     fn default() -> Self {
@@ -385,7 +384,8 @@ impl Default for UserSettings {
             enable_stats_on_homepage: false, 
             enable_nodes_on_homepage: false, 
             enable_console_entry_on: "top".to_string(), 
-            show_server_console_running_dialog: "all".to_string()
+            show_server_console_running_dialog: "all".to_string(),
+            status_type: "server-process".to_string()
         }
     }
 }

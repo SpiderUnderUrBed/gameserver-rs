@@ -69,6 +69,7 @@ pub enum StateActionType {
 
 pub struct ServerStateRequest {
     // pub(crate) state_action: StateActionType
+    pub timeout: bool
 }
 
 pub struct RemoteFile {

@@ -22,6 +22,7 @@ export interface SyncableUserSettings {
 	enable_nodes_on_homepage: boolean;
 	enable_console_entry_on: string;
 	show_server_console_running_dialog: string;
+	status_type: 'server-process' | 'manual-click' | 'server-keyword' | 'node-status';
 }
 
 export interface UserSettings extends SyncableUserSettings {
@@ -33,6 +34,7 @@ export const defaultSyncableUserSettings = (): SyncableUserSettings => ({
 	enable_nodes_on_homepage: false,
 	enable_console_entry_on: 'top',
 	show_server_console_running_dialog: 'all',
+	status_type: 'server-process'
 });
 
 export interface UserTimestamps {

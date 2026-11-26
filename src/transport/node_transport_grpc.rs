@@ -346,6 +346,22 @@ impl ConsoleInterface {
             false
         }
     }
+    pub fn is_blocked(&self) -> bool {
+        if self.console_out.try_lock().is_err() {
+            true
+        } else if self.console_in.try_lock().is_err(){
+            true
+        } else if self.proxy_in.try_lock().is_err(){
+            true
+        } else if self.proxy_out.try_write().is_err(){
+            true
+        } else {
+            false
+        }
+    }
+    pub async fn closed(&self){
+        self.close_task_event.notified().await;
+    }
     pub fn close(&self) {
         self.close_task_event.notify_waiters();
     }
@@ -430,9 +446,10 @@ impl StreamTransportable for StartServerRequest {
         &mut self,
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+
         let state = arc_state.load();
         let connection = state.current_node.connection.clone();
-        let Some(connection_handler) =  connection else {
+        let Some(connection_handler) = connection else {
             return Err("No connection working".into());
         };
 
@@ -440,7 +457,7 @@ impl StreamTransportable for StartServerRequest {
         let outbound_stream = ReceiverStream::new(server_in_rx);
 
         let Some(clients) = connection_handler.clients.as_ref().clone() else {
-            return Err("no clients".into())
+            return Err("no clients".into());
         };
 
         match clients.server_edit_client.clone().start(outbound_stream).await {
@@ -449,24 +466,22 @@ impl StreamTransportable for StartServerRequest {
 
                 let stream = stream::unfold(raw_stream, move |mut raw_stream| {
                     async move {
-                        loop {
-                            if let Some(result) = raw_stream.next().await {
-                                match result {
-                                    Ok(message) => {
-                                        let console_data: ConsoleData = ConsoleData {
-                                            authcode: "0".to_string(),
-                                            data: message.data,
-                                            server: "unknown".into(),
-                                            channel: "stdout".into(),
-                                            message: "console".into(),
-                                        };
-                                        return Some((console_data, raw_stream));
-                                    },
-                                    Err(e) => {
-                                        eprintln!("{:#?}", e);
-                                        return None;
-                                    }
-                                }
+                        match raw_stream.next().await {
+                            Some(Ok(message)) => {
+                                let console_data = ConsoleData {
+                                    authcode: "0".to_string(),
+                                    data: message.data,
+                                    server: "unknown".into(),
+                                    channel: "stdout".into(),
+                                    message: "console".into(),
+                                };
+                                Some((console_data, raw_stream))
+                            }
+                            Some(Err(e)) => {
+                                None
+                            }
+                            None => {
+                                None
                             }
                         }
                     }
@@ -474,17 +489,17 @@ impl StreamTransportable for StartServerRequest {
 
                 *self.interface.console_out.lock().await = Some(stream.boxed());
                 *self.interface.console_in.lock().await = Some(server_in_tx);
-                let _ = self.interface.active_event.send_replace(ConsoleEvent::Starting);
 
+                let _ = self.interface.active_event.send_replace(ConsoleEvent::Starting);
+                
                 Ok(())
             }
             Err(e) => {
-                Err("error".into())
+                Err(format!("error: {e}").into())
             }
         }
     }
 }
-
 
 impl NodeTransportable for StopServerRequest {
     type Output = ();

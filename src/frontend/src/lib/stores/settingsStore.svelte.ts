@@ -57,6 +57,7 @@ export interface PersistentUserSettings {
     enable_statistics_on_home_page: boolean,
     enable_nodes_on_home_page: boolean,
     console_entry_on_top: boolean,
+    status_type: string
 }
 
 export interface Settings extends GlobalSettings, EphemeralSettings, LocalUserSettings, PersistentUserSettings {}
@@ -74,6 +75,7 @@ const defaultSettings = (): Settings => ({
     rcon_password: "",
     lock: false,
     client_filter: [{ kind: "none" }],
+    status_type: 'server-process'
 });
 
 
@@ -85,22 +87,6 @@ export class SettingsStore {
     public lastModifiedTimestamp = $state<string | null>(); 
 
     async init(){
-        // this.currentSettings = {
-		// 	enable_nodes_on_home_page: false,
-		// 	enable_statistics_on_home_page: false,
-		// 	show_server_console_running_dialog: "all",
-		// 	console_entry_on_top: false,
-		// 	force_sandbox: false,
-		// 	file_system_driver: { kind: "none" },
-		// 	filter: { kind: "none" },
-		// 	rcon_url: '',
-		// 	rcon_password: '',
-		// 	lock: false,
-		// 	client_filter: [{
-		// 		kind: 'none'
-		// 	}],
-		// 	disable_custom_servers: false
-        // }
     }
 
     public async loadGlobalSettings(): Promise<GlobalSettings | undefined> {
@@ -119,6 +105,13 @@ export class SettingsStore {
     public async changeSettings(settings: Settings){
         this.currentSettings = settings;
         this.lastModifiedTimestamp = new Date().toISOString();
+    }
+
+    public async changeUserSettings(settings: Partial<UserSettings>) {
+        this.currentSettings = {
+            ...this.currentSettings,
+            ...settings
+        };
     }
 
     // private getGlobalSettings(): GlobalSettings {
@@ -148,6 +141,7 @@ export class SettingsStore {
         const client_filters = localStorage.getItem('client_filter');
         const console_entry = localStorage.getItem('enable_console_entry_on_top');
         const dialog = localStorage.getItem('show_server_console_running_dialog');
+        const status_type = localStorage.getItem('status_type');
 
         return {
             client_filters: client_filters ? JSON.parse(client_filters) : [{ kind: "none" }],
@@ -155,6 +149,7 @@ export class SettingsStore {
             enable_nodes_on_homepage: this.getBool('enable_nodes_on_homepage'),
             enable_console_entry_on: console_entry === 'bottom' ? 'bottom' : 'top',
             show_server_console_running_dialog: dialog ?? 'all',
+            status_type: (status_type ?? 'server-process') as UserSettings['status_type'],
         };
     }
 
@@ -167,6 +162,7 @@ export class SettingsStore {
         this.currentSettings.enable_nodes_on_home_page = currentStoredSettings.enable_nodes_on_homepage;
         this.currentSettings.console_entry_on_top = currentStoredSettings.enable_console_entry_on == "top";
         this.currentSettings.show_server_console_running_dialog = currentStoredSettings.show_server_console_running_dialog;
+        this.currentSettings.status_type = currentStoredSettings.status_type;
 
     }
     public storeUserSettingsLocally(){
@@ -175,6 +171,7 @@ export class SettingsStore {
         localStorage.setItem('enable_nodes_on_homepage', this.currentSettings?.enable_nodes_on_home_page ? "true" : "false");
         localStorage.setItem('enable_console_entry_on_top', this.currentSettings?.console_entry_on_top ? "top" : "bottom");
         localStorage.setItem('show_server_console_running_dialog', this.currentSettings?.show_server_console_running_dialog as string);
+        localStorage.setItem('status_type', this.currentSettings?.status_type);
         if (this.lastModifiedTimestamp){
             localStorage.setItem('settings_last_modified', this.lastModifiedTimestamp);
         }

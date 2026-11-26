@@ -629,12 +629,28 @@ impl ConsoleInterface {
             None
         }
     }
+    pub fn is_blocked(&self) -> bool {
+        if self.console_out.try_lock().is_err() {
+            true
+        } else if self.console_in.try_lock().is_err(){
+            true
+        } else if self.proxy_in.try_lock().is_err(){
+            true
+        } else if self.proxy_out.try_write().is_err(){
+            true
+        } else {
+            false
+        }
+    }
     pub fn active(&self) -> bool {
         if matches!(*self.active_event.borrow(), ConsoleEvent::Started){
             true
         } else {
             false
         }
+    }
+    pub async fn closed(&self) {
+        self.close_task_event.notified().await;
     }
     pub fn close(&self) {
         self.close_task_event.notify_waiters();
@@ -656,32 +672,41 @@ impl StreamTransportable for StartServerRequest {
         &mut self,
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+
         let state = arc_state.load();
         let connection = state.current_node.connection.clone();
-        let Some(connection_handler) =  connection else {
+        let Some(connection_handler) = connection else {
             return Err("No connection working".into());
         };
 
-
-        let bytes = convert_into_request(&MessagePayload {
+        let bytes = match convert_into_request(&MessagePayload {
             r#type: "command".to_string(),
             message: "start_server".to_string(),
             authcode: "".to_string(),
-        }).unwrap();
+        }) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return Err(format!("failed to build request: {:?}", e).into());
+            }
+        };
 
-        if *connection_handler.current_active_priority.lock().await > 0 {
-            return Err("high priority task is occuring and cant be interfered with".into())
+        let priority = *connection_handler.current_active_priority.lock().await;
+        if priority > 0 {
+            return Err("high priority task is occuring and cant be interfered with".into());
         }
 
-        if connection_handler.proxy_tx.is_none(){
+        if connection_handler.proxy_tx.is_none() {
             return Err("no stream".into());
         }
         let proxy_tx = connection_handler.proxy_tx.clone().unwrap();
-        let _ = proxy_tx.send(bytes);
+
+        if let Err(e) = proxy_tx.send(bytes) {
+            println!("error sending to proxy in start request");
+        } 
         drop(state);
-        
-        // let (server_tx, server_rx) = tokio::sync::mpsc::channel(32);
-         let (tx, proxy_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+        let (tx, proxy_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
         let share_tx_guard = connection_handler.share_tx.clone();
         let mut share_tx = share_tx_guard.lock().await;
         let index = share_tx.len();
@@ -698,13 +723,16 @@ impl StreamTransportable for StartServerRequest {
                 loop {
                     match console_task.input.recv().await {
                         Some(bytes) => {
-                            if let Ok(value) = serde_json::from_slice::<ConsoleData>(&bytes) {
-                                return Some((value, console_task));
+                            match serde_json::from_slice::<ConsoleData>(&bytes) {
+                                Ok(value) => {
+                                    return Some((value, console_task));
+                                }
+                                Err(_) => {}
                             }
                         }
                         None => {
                             let mut share_tx = console_task.share_tx_guard.lock().await;
-                            share_tx.remove(&index);
+                            let _ = share_tx.remove(&index);
                             return None;
                         }
                     }
@@ -714,9 +742,10 @@ impl StreamTransportable for StartServerRequest {
 
         *self.interface.console_out.lock().await = Some(stream.boxed());
         *self.interface.console_in.lock().await = Some(proxy_tx.clone());
+
         let _ = self.interface.active_event.send_replace(ConsoleEvent::Starting);
+
         Ok(())
-        // Ok(server_rx)
     }
 }
 
@@ -1015,12 +1044,14 @@ impl NodeTransportable for IntegrationKeyRequest {
 impl NodeTransportable for ServerStateRequest {
     type Output = ServerStatus;
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+
         let connection = state.current_node.connection.clone();
-        let Some(connection_handler) =  connection else {
+        let Some(connection_handler) = connection else {
             return Err("No connection working".into());
         };
 
-        if *connection_handler.current_active_priority.lock().await > 0 {
+        let priority = *connection_handler.current_active_priority.lock().await;
+        if priority > 0 {
             return Err("high priority task is occuring and cant be interfered with".into())
         }
 
@@ -1032,10 +1063,12 @@ impl NodeTransportable for ServerStateRequest {
         }))
         .unwrap();
 
-        if connection_handler.proxy_tx.is_none(){
+        if connection_handler.proxy_tx.is_none() {
             return Err("no stream".into());
         }
-        let _ = connection_handler.proxy_tx.clone().unwrap().send(bytes);
+        if let Err(e) = connection_handler.proxy_tx.clone().unwrap().send(bytes) {
+            println!("error sending to proxy for server state request");
+        }
 
         let (tx, mut proxy_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let share_tx_guard = connection_handler.share_tx.clone();
@@ -1044,16 +1077,39 @@ impl NodeTransportable for ServerStateRequest {
         share_tx.insert(index, tx);
         drop(share_tx);
 
-        while let Some(bytes) = proxy_rx.recv().await {
-            if let Ok(ok_response) = serde_json::from_slice::<OkResponse>(&bytes){
-                if let Some(raw_status) = ok_response.Ok.get("message"){
-                    
-                    if let Ok(status) = serde_json::from_value::<ServerStatus>(raw_status.clone()){
-                        return Ok(status);
+        let timeout = sleep(Duration::from_secs(20));
+        tokio::pin!(timeout);
+
+        loop {
+            tokio::select! {
+                response = proxy_rx.recv() => {
+                    if let Some(bytes) = response {
+                        match serde_json::from_slice::<OkResponse>(&bytes) {
+                            Ok(ok_response) => {
+                                if let Some(raw_status) = ok_response.Ok.get("message") {
+                                    match serde_json::from_value::<ServerStatus>(raw_status.clone()) {
+                                        Ok(status) => {
+                                            let mut share_tx = share_tx_guard.lock().await;
+                                            share_tx.remove(&index);
+
+                                            return Ok(status);
+                                        }
+                                        Err(_) => {}
+                                    }
+                                } 
+                            }
+                            Err(_) => {}
+                        }
+                    } else {
+                        break;
                     }
                 }
+                _ = &mut timeout, if self.timeout => {
+                    break;
+                }
             }
-        } 
+        }
+
         let mut share_tx = share_tx_guard.lock().await;
         share_tx.remove(&index);
 
