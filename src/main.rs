@@ -2198,18 +2198,13 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let lock = state.lock.clone();
 
     let (server_out_tx, mut server_out_rx) = mpsc::channel::<ConsoleData>(32);
-    tokio::spawn(async move {
-        while let Some(msg) = server_out_rx.recv().await {
-            if let Err(e) = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await {
-                println!("Error with sending to websocket: {:#?}", e);
-                break;
-            }
-        }
-    });
 
     drop(state);
     let start_reader_task = Arc::new(Notify::new());
 
+    let console_change_event_lock = Arc::new(RwLock::new(None));
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+    
     let cloned_arc_state = arc_state.clone();
     let server_change_event = inner_current_user
         .clone()
@@ -2222,6 +2217,39 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let inner_start_reader_task = start_reader_task.clone();
 
+    tokio::spawn(async move {
+        loop {
+            inner_start_reader_task.notified().await;
+
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event: &Arc<Notify> = console_change_event_guard.as_ref().unwrap();
+
+            loop {
+                tokio::select! {
+                    _ = console_change_event.notified() => {
+                        break;
+                    }
+                    _ = inner_server_change_event.notified() => {
+                        break;
+                    },
+                    res = server_out_rx.recv() => {
+                        match res {
+                            Some(msg) => {
+                                if let Err(e) = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await {
+                                    println!("Error with sending to websocket: {:#?}", e);
+                                    break;
+                                }
+                            },
+                            None => break
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let inner_start_reader_task = start_reader_task.clone();
+
     let console_in = Arc::new(RwLock::new(None));
     let inner_console_in = console_in.clone();
 
@@ -2231,8 +2259,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let current_server_name_lock = Arc::new(RwLock::new(None));
     let inner_server_name = current_server_name_lock.clone();
 
-    let console_change_event_lock = Arc::new(RwLock::new(None));
     let inner_console_change_event_lock = console_change_event_lock.clone();
+    let inner_server_change_event = server_change_event.clone();
 
     tokio::spawn(async move {
         loop {

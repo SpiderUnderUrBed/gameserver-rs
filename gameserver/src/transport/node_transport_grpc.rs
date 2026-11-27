@@ -270,8 +270,8 @@ impl ServerEdit for Connection {
                             "unknown".into()
                         ).await;
                     }
-                    Err(_) => {
-                        println!("got an error in the stream");
+                    Err(e) => {
+                        println!("got an error in the stream, {:#?}", e);
                     }
                 }
             }
