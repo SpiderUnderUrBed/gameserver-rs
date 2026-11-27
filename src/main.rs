@@ -2185,6 +2185,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let (mut sender, mut receiver) = socket.split();
 
+    let global_ws_task = Arc::new(CancellationToken::new());
+    let mut tasks = tokio::task::JoinSet::new();
     
     let state = arc_state.load();
     let current_user;
@@ -2217,8 +2219,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let inner_start_reader_task = start_reader_task.clone();
 
-    tokio::spawn(async move {
-        loop {
+    tasks.spawn(async move {
+        'ws_receiver: loop {
             inner_start_reader_task.notified().await;
 
             let console_change_event_guard = inner_console_change_event_lock.read().await;
@@ -2237,7 +2239,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                             Some(msg) => {
                                 if let Err(e) = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await {
                                     println!("Error with sending to websocket: {:#?}", e);
-                                    break;
+                                    break 'ws_receiver;
                                 }
                             },
                             None => break
@@ -2262,7 +2264,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let inner_console_change_event_lock = console_change_event_lock.clone();
     let inner_server_change_event = server_change_event.clone();
 
-    tokio::spawn(async move {
+    let inner_global_ws_task = global_ws_task.clone();
+    tasks.spawn(async move {
         loop {
             let current_observing_process;
             let current_observing_process_option = &inner_current_user
@@ -2295,8 +2298,14 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 let inner_process_guard = (*process.load_full()).clone();
                 drop(process);
 
+                let inner_global_ws_task = inner_global_ws_task.clone();
+                
                 tokio::spawn(async move {
                     loop {
+                        if inner_global_ws_task.clone().is_cancelled() {
+                            break;
+                        }
+
                         let mut inner_process_guard = (*inner_process.load_full()).clone();
                         *inner_server_name.write().await = Some(inner_process_guard.name.clone());
                         if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
@@ -2333,14 +2342,15 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let inner_server_change_event = server_change_event.clone();
     let inner_console_change_event_lock = console_change_event_lock.clone();
 
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             inner_start_reader_task.notified().await;
-            let mut console_out_binding = console_out.write().await;
-            let console_out = console_out_binding.as_mut().unwrap();
 
             let console_change_event_guard = inner_console_change_event_lock.read().await;
             let console_change_event = console_change_event_guard.as_ref().unwrap();
+
+            let mut console_out_binding = console_out.write().await;
+            let console_out = console_out_binding.as_mut().unwrap();
 
             loop {
                 tokio::select! {
@@ -2366,8 +2376,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let inner_console_change_event_lock = console_change_event_lock.clone();
 
     // Main receive loop
-    tokio::spawn(async move {
-        loop {
+    tasks.spawn(async move {
+        'ws_receiver: loop {
             let inner_start_reader_task = start_reader_task.clone();
             let inner_console_in = console_in.clone();
             
@@ -2402,7 +2412,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                                 }
                             } else {
                                 println!("[Conn {}] DISCONNECTED", conn_id);
-                                break;
+                                break 'ws_receiver;
                                 // break 'reader_task
                             }
                         }
@@ -2413,7 +2423,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
             }
         }
     });
-    std::future::pending::<()>().await;
+    tasks.join_next().await;
+    global_ws_task.cancel();
 }
 
 async fn authorize(
@@ -3042,6 +3053,7 @@ pub async fn start_server(
 
     if current_process.console_interface.is_blocked(){
         println!("console interface is blocked, remaking");
+        current_process.console_interface.close();
         current_process.console_interface = ConsoleInterface::default();
         current_process_lock.store(current_process.clone().into());
         current_process.change_console_event.notify_waiters();
