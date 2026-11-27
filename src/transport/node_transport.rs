@@ -81,7 +81,10 @@ impl NodeTransportable for ServernameRequest {
     type Output = String;
 
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -92,7 +95,10 @@ impl NodeTransportable for CapabilitiesRequest {
     type Output = ();
 
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -111,12 +117,15 @@ impl NodeTransportable for PasswordRequest {
     type Output = ();
 
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
 
-        let mut bytes = convert_into_request(&AuthTcpMessage {
+        let bytes = convert_into_request(&AuthTcpMessage {
             password: self.password.clone(),
         })?;
 
@@ -403,7 +412,10 @@ impl NodeTransportable for LsRequest {
     type Output = DirectoryResponse;
     async fn node_transport(&self, state: &AppState) -> Result<DirectoryResponse, Box<dyn Error + Send + Sync>> {
         
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -454,7 +466,10 @@ impl NodeTransportable for LsRequest {
 impl NodeTransportable for DeleteServerRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -495,7 +510,11 @@ impl StreamTransportable for CreateServerRequest {
         &mut self,
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
-        let Some(ref connection_handler) = arc_state.load().current_node.connection else {
+        let Some(ref current_node) = arc_state.load().current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
 
@@ -673,9 +692,13 @@ impl StreamTransportable for StartServerRequest {
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
 
+
         let state = arc_state.load();
-        let connection = state.current_node.connection.clone();
-        let Some(connection_handler) = connection else {
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
 
@@ -752,7 +775,11 @@ impl StreamTransportable for StartServerRequest {
 impl NodeTransportable for StopServerRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -784,7 +811,10 @@ impl StreamTransportable for ConnectServerRequest {
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
         let state = arc_state.load();
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -848,7 +878,10 @@ impl StreamTransportable for ConnectServerRequest {
 impl NodeTransportable for MigrateRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -876,11 +909,13 @@ impl NodeTransportable for MigrateRequest {
 impl NodeTransportable for SetServerRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
-
         if *connection_handler.current_active_priority.lock().await > 0 {
             // if *connection_handler.current_active_priority.lock().await > 0 {
             return Err("high priority task is occuring and cant be interfered with".into())
@@ -912,7 +947,10 @@ impl NodeTransportable for SetServerRequest {
 impl NodeTransportable for ServerDataRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -948,7 +986,10 @@ impl NodeTransportable for ServerDataRequest {
 impl NodeTransportable for FilterRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -978,7 +1019,10 @@ impl NodeTransportable for FilterRequest {
 impl NodeTransportable for Ping {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -1006,7 +1050,10 @@ impl NodeTransportable for Ping {
 impl NodeTransportable for IntegrationKeyRequest {
     type Output = ();
     async fn node_transport(&self, state: &AppState) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -1045,8 +1092,11 @@ impl NodeTransportable for ServerStateRequest {
     type Output = ServerStatus;
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
 
-        let connection = state.current_node.connection.clone();
-        let Some(connection_handler) = connection else {
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
 
@@ -1125,7 +1175,11 @@ impl StreamTransportable for ServerStateRequest {
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
         let state = arc_state.load();
-        let connection = state.current_node.connection.clone();
+
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -1230,7 +1284,12 @@ impl StreamTransportable for FileUploadRequest {
         arc_state: Arc<ArcSwap<AppState>>,
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
         let state = arc_state.load();
-        let connection = state.current_node.connection.clone();
+
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -1298,7 +1357,10 @@ impl StreamTransportable for FileDownloadRequest {
     ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
         let state = arc_state.load();
         
-        let connection = state.current_node.connection.clone();
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
         let Some(connection_handler) =  connection else {
             return Err("No connection working".into());
         };
@@ -1325,7 +1387,10 @@ impl StreamTransportable for FileDownloadRequest {
             while let Ok(bytes) = stream.recv_async().await {
                 let tx = {
                     let state = inner_arc_state.load();
-                    let connection = state.current_node.connection.clone();
+                    let Some(ref current_node) = state.current_node else {
+                        break;
+                    };
+                    let connection = current_node.connection.clone();
                     let Some(ref connection_handler) =  connection else {
                         break;
                     };

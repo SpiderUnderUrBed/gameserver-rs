@@ -632,7 +632,7 @@ pub struct AppState {
     // tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     // rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
     additonal_nodes: DashMap<String, NodeWithConn>,
-    current_node: NodeWithConn,
+    current_node: Option<NodeWithConn>,
     user_clients: Arc<DashMap<i128, Arc<RwLock<UserClient>>>>,
     // ws_tx: broadcast::Sender<String>,
     // server_start_event: Arc<Notify>,
@@ -940,7 +940,7 @@ async fn establish_connection(
     //     NodeType::Custom(None)
     // };
 
-    state.current_node = node;
+    state.current_node = Some(node);
     arc_state.store(Arc::new(state.clone()));
 
     Ok(())
@@ -1105,7 +1105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         server_processes: Arc::new(DashMap::new()),
         // server_start_event: Arc::new(Notify::new()),
         base_path: base_path.clone(),
-        current_node: NodeWithConn::default(),
+        current_node: None,
         database: database.clone(),
         client,
         additonal_nodes: nodes,
@@ -1848,18 +1848,18 @@ async fn fetch_current_node(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    if state.current_node.name.is_empty() {
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
-    } else {
-        Ok(Json(Node {
-            nodename: state.current_node.name.clone(),
-            ip: state.current_node.ip.clone(),
-            node_enabled: NodeEnabled::Unknown,
-            nodetype: state.current_node.nodetype.clone(),
-            k8s_type: state.current_node.k8s_type.clone(),
-            timestamps: NodeTimestamps::default()
-        }))
-    }
+    let Some(ref current_node) = state.current_node else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    Ok(Json(Node {
+        nodename: current_node.name.clone(),
+        ip: current_node.ip.clone(),
+        node_enabled: NodeEnabled::Unknown,
+        nodetype: current_node.nodetype.clone(),
+        k8s_type: current_node.k8s_type.clone(),
+        timestamps: NodeTimestamps::default()
+    }))
 
     // let option_node = state
     //     .database
@@ -3814,8 +3814,11 @@ async fn change_node(
 
     let _ = state.server_check_event.send(ServerCheckEvent::Clear);
     
-    if let Some(connection) = &state.current_node.connection {
-        connection.end_connection();
+
+    if let Some(current_node) = &state.current_node {    
+        if let Some(connection) = &current_node.connection {
+            connection.end_connection();
+        }
     }
 
     if let Err(e) = establish_connection(arc_state, node.ip, true).await{
@@ -4454,7 +4457,7 @@ mod tests {
             // ws_rx: ws_rx.resubscribe(),
             // server_console: None,
             base_path: base_path.clone(),
-            current_node: NodeWithConn::default(),
+            current_node: None,
             database: database.clone(),
             client,
             additonal_nodes: nodes,
