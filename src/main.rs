@@ -2202,7 +2202,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let (server_out_tx, mut server_out_rx) = mpsc::channel::<ConsoleData>(32);
 
     drop(state);
-    let start_reader_task = Arc::new(Notify::new());
+    let start_reader_task = watch::channel(true);
 
     let console_change_event_lock = Arc::new(RwLock::new(None));
     let inner_console_change_event_lock = console_change_event_lock.clone();
@@ -2217,11 +2217,14 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     let inner_server_change_event = server_change_event.clone();
 
-    let inner_start_reader_task = start_reader_task.clone();
+    let mut inner_start_reader_task = start_reader_task.clone();
 
     tasks.spawn(async move {
         'ws_receiver: loop {
-            inner_start_reader_task.notified().await;
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
 
             let console_change_event_guard = inner_console_change_event_lock.read().await;
             let console_change_event: &Arc<Notify> = console_change_event_guard.as_ref().unwrap();
@@ -2285,7 +2288,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
             if let Some(process) = state.server_processes.clone().get(current_observing_process){
                 let inner_process = process.clone();
-                let inner_start_reader_task = inner_start_reader_task.clone();
+                let mut inner_start_reader_task = inner_start_reader_task.clone();
                 let inner_console_in = inner_console_in.clone();
                 let inner_console_out = inner_console_out.clone();
                 let inner_server_name = current_server_name_lock.clone();
@@ -2300,7 +2303,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
                     *inner_console_out.write().await = Some(console_out);
                     *inner_console_in.write().await = Some(console_in.clone());
-                    inner_start_reader_task.notify_waiters();
+                    inner_start_reader_task.0.send_replace(true);
+                    inner_start_reader_task.1.mark_changed();
                     inner_process.store(Arc::new(inner_process_guard));
                 } else {
                     inner_process_guard.console_interface.activate().await;
@@ -2313,7 +2317,8 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                     if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
                         *inner_console_out.write().await = Some(console_out);
                         *inner_console_in.write().await = Some(console_in.clone());
-                        inner_start_reader_task.notify_waiters();
+                        inner_start_reader_task.0.send_replace(true);
+                        inner_start_reader_task.1.mark_changed();
                         inner_process.store(Arc::new(inner_process_guard));
                     }
                 }
@@ -2326,6 +2331,7 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                     _ = inner_process_guard.console_interface.closed() => {
                     }
                 }
+                inner_start_reader_task.0.send_replace(false);
             } else {
                 drop(state);
                 let _ = inner_server_change_event.notified().await;
@@ -2334,14 +2340,17 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
 
     });
 
-    let inner_start_reader_task = start_reader_task.clone();
+    let mut inner_start_reader_task = start_reader_task.clone();
     let inner_server_out_tx = server_out_tx.clone();
     let inner_server_change_event = server_change_event.clone();
     let inner_console_change_event_lock = console_change_event_lock.clone();
 
     tasks.spawn(async move {
         loop {
-            inner_start_reader_task.notified().await;
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
 
             let console_change_event_guard = inner_console_change_event_lock.read().await;
             let console_change_event = console_change_event_guard.as_ref().unwrap();
@@ -2375,10 +2384,14 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     // Main receive loop
     tasks.spawn(async move {
         'ws_receiver: loop {
-            let inner_start_reader_task = start_reader_task.clone();
+            let mut inner_start_reader_task = start_reader_task.clone();
             let inner_console_in = console_in.clone();
             
-            inner_start_reader_task.notified().await;
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
+            
             let servername = inner_server_name.read().await.clone().unwrap();
 
             let console_change_event_guard = inner_console_change_event_lock.read().await;
