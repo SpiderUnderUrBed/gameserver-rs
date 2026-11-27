@@ -2264,7 +2264,6 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
     let inner_console_change_event_lock = console_change_event_lock.clone();
     let inner_server_change_event = server_change_event.clone();
 
-    let inner_global_ws_task = global_ws_task.clone();
     tasks.spawn(async move {
         loop {
             let current_observing_process;
@@ -2294,35 +2293,33 @@ async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_
                 let change_console_event = process.load().change_console_event.clone();
 
                 *inner_console_change_event_lock.write().await = Some(change_console_event.clone());
-
-                let inner_process_guard = (*process.load_full()).clone();
                 drop(process);
 
-                let inner_global_ws_task = inner_global_ws_task.clone();
-                
-                tokio::spawn(async move {
-                    loop {
-                        if inner_global_ws_task.clone().is_cancelled() {
-                            break;
-                        }
+                let mut inner_process_guard = (*inner_process.load_full()).clone();
+                *inner_server_name.write().await = Some(inner_process_guard.name.clone());
+                if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
+                    *inner_console_out.write().await = Some(console_out);
+                    *inner_console_in.write().await = Some(console_in.clone());
+                    inner_start_reader_task.notify_waiters();
+                    inner_process.store(Arc::new(inner_process_guard));
+                } else {
+                    inner_process_guard.console_interface.activate().await;
+                    inner_process.store(Arc::new(inner_process_guard));
 
-                        let mut inner_process_guard = (*inner_process.load_full()).clone();
-                        *inner_server_name.write().await = Some(inner_process_guard.name.clone());
-                        if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
-                            *inner_console_out.write().await = Some(console_out);
-                            *inner_console_in.write().await = Some(console_in.clone());
-                            inner_start_reader_task.notify_waiters();
-                            inner_process.store(Arc::new(inner_process_guard));
-                            break;
-                        } else {
-                            inner_process_guard.console_interface.activate().await;
-                            inner_process.store(Arc::new(inner_process_guard));
-                            continue;
-                        }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    
+                    let mut inner_process_guard = (*inner_process.load_full()).clone();
+                    
+                    if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
+                        *inner_console_out.write().await = Some(console_out);
+                        *inner_console_in.write().await = Some(console_in.clone());
+                        inner_start_reader_task.notify_waiters();
+                        inner_process.store(Arc::new(inner_process_guard));
                     }
-                });
+                }
                 drop(state);
                 
+                let inner_process_guard = inner_process.load();
                 tokio::select! {
                     _ = change_console_event.notified() => {},
                     _ = inner_server_change_event.notified() => {},
