@@ -3,63 +3,75 @@
 	import TopmostBar from '../../components/dashboard/TopmostBar.svelte';
 	import { onMount } from 'svelte';
 	import { serverConsole, type GetCurrentNodeResponse } from '../../lib/stores/serverConsoleStore.svelte';
-	import { Toaster, toast } from 'svelte-sonner';
+	import { toast } from 'svelte-sonner';
 	import { httpClient } from '../../lib/utils/http';
+	import { shouldNotifyOnce } from '../../lib/utils/sessionNotification';
 	import { showNodeDialog, showServerDialog } from './home/dialogs';
-	
+
+	let { outlet }: { outlet?: Snippet } = $props();
+
 	let selectNodeReminder = async () => {
 		let found_node = false;
 		try {
-			const node = await httpClient.get<GetCurrentNodeResponse>(`/api/getcurrentnode`, {}).json();
+			await httpClient.get<GetCurrentNodeResponse>(`/api/getcurrentnode`, {}).json();
 			found_node = true;
 		} catch (e) {
 			found_node = false;
 		}
-		if (!found_node){
+		if (!found_node && shouldNotifyOnce('session-warning:no-current-node')) {
 			toast('No current node was selected (required)', {
-					action: {
-						label: 'Select a node',
-						onClick: () => showNodeDialog.set(true)
-					}
-				});	
+				action: {
+					label: 'Select a node',
+					onClick: () => showNodeDialog.set(true)
+				}
+			});
 		}
-	}
+	};
+
 	let selectServerReminder = async () => {
 		let found_server = false;
 		try {
-			await serverConsole.fetchCurrentServer()
-			if (serverConsole.selectedServer){
+			await serverConsole.fetchCurrentServer();
+			if (serverConsole.selectedServer) {
 				found_server = true;
 			}
 		} catch (e) {
 			found_server = false;
 		}
-		if (!found_server){
+		if (!found_server && shouldNotifyOnce('session-warning:no-current-server')) {
 			toast('No current server was selected (required)', {
-					action: {
-						label: 'Select a server',
-						onClick: () => showServerDialog.set(true)
-					}
-				});	
+				action: {
+					label: 'Select a server',
+					onClick: () => showServerDialog.set(true)
+				}
+			});
 		}
-	}
+	};
 
-	onMount(() => {
+	onMount(async () => {
+		if (window.location.pathname.startsWith('/auth')) {
+			return;
+		}
+
 		const metaTag = document.querySelector('meta[name="site-url"]');
 		const basePath = metaTag?.getAttribute('content')?.replace(/\/$/, '') ?? '';
 		serverConsole.init(basePath);
-		selectServerReminder();
-		selectNodeReminder();
+		await Promise.allSettled([
+			serverConsole.fetchCurrentServer(),
+			serverConsole.getCurrentNode()
+		]);
+		await Promise.allSettled([
+			selectServerReminder(),
+			selectNodeReminder()
+		]);
 	});
-
-	const { outlet }: { outlet?: Snippet } = $props();
 </script>
 
 <div class="content-grid">
-    <TopmostBar />
-    <div class="outlet-wrapper">
-        {@render outlet?.()}
-    </div>
+	<TopmostBar />
+	<div class="outlet-wrapper">
+		{@render outlet?.()}
+	</div>
 </div>
 
 

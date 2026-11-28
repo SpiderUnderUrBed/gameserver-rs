@@ -14,6 +14,7 @@
 	import { httpClient } from '../../../lib/utils/http';
 	import * as v from 'valibot';
 	import { parse } from 'svelte/compiler';
+	import { userStore, type UserSettings } from '../../../lib/stores/usersStore.svelte';
 
 	let store = new SettingsStore();
 	let settings = $state<Settings | undefined>({
@@ -31,11 +32,22 @@
 		lock: false,
 		client_filter: [{
 			kind: 'none'
-		}]
+		}],
+		force_sandbox: false,
+		disable_custom_servers: false,
+		show_server_console_running_dialog: '',
+		status_type: 'server-process'
 	})
 
+	let refreshSettings = async () => {
+        await store.getSettings().then((settings) => {
+            store.currentSettings = { ...store.currentSettings, ...settings } as Settings;
+        })
+		store.loadUserSettingsLocally(); 
+	}
+
 	onMount(async () => {
-		await store.refreshSettings();
+		await refreshSettings();
 		settings = await store.getSettings();
 		serverConsole.filters = settings?.client_filter;
 		await fetchServers();
@@ -83,6 +95,8 @@
 	let switchNodeId = $state('');
 
 	let nodeStatus = $state('');
+
+	let showServerConsoleRunningDialogSelected = $state('all');
 
 	const fetchNodes = async () => {
 		serverConsole.fetchNodes().then((node_list) => {
@@ -134,6 +148,43 @@
 		nodeType = 'Custom';
 		fetchNodes();
 	};
+
+	const switchNode = async (event: SubmitEvent) => {
+		if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
+		serverConsole.changeNode(serverName, switchNodeId)
+	}
+
+	const deleteServer = async (event: SubmitEvent) => {
+		if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
+		serverConsole.addConsoleEntry({
+			type: 'output',
+			text: 'Delete server request executed',
+			count: 0
+		});	
+		await serverConsole.deleteServer(selectedServerName, '0', deleteServerFiles);
+		await fetchServers();
+		(<HTMLFormElement>event.target).reset();
+	};
+
+	const startServerAndSave = async (event: SubmitEvent) => {
+		userStore.getOwnUser().then(async (user) => {
+			if (user){
+				const newSettings: UserSettings = {
+					...user.settings,
+					show_server_console_running_dialog: showServerConsoleRunningDialogSelected
+				};
+				store.changeUserSettings(newSettings);
+				store.storeUserSettingsLocally();
+				
+				userStore.editUser(user.username, "", user?.user_perms, newSettings).then(() => {
+					console.log('updated status settings');
+				})
+			}
+		});
+
+		if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
+		serverConsole.startServer()
+	}
 
 	// For modals I want to override everything i use showModal rather than trying to set one to false and the other to true
 	// which causes issues with the DOM
@@ -374,17 +425,7 @@
 
 <dialog id="delete-server-dialog" class="modal">
 	<form
-		onsubmit={async (event) => {
-			if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
-			serverConsole.addConsoleEntry({
-				type: 'output',
-				text: 'Delete server request executed',
-				count: 0
-			});	
-			await serverConsole.deleteServer(selectedServerName, '0', deleteServerFiles);
-			await fetchServers();
-			(<HTMLFormElement>event.target).reset();
-		}}
+		onsubmit={deleteServer}
 		method="dialog"
 		class="modal-box"
 	>
@@ -415,10 +456,7 @@
 
 <dialog id="switch-node-dialog" class="modal" onclose={() => showNodeDialog.set(false)}>
 	<form 
-		onsubmit={(event) => {
-			if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
-			serverConsole.changeNode(serverName, switchNodeId)
-		}}
+		onsubmit={switchNode}
 		method="dialog"
 		class="modal-box"
 	>
@@ -452,6 +490,28 @@
 				Cancel
 			</button>
 			<button class="btn btn-primary" type="submit">Submit</button>
+		</div>
+	</form>
+</dialog>
+
+<dialog class="modal" id="warn-start-server-dialog">
+	<form onsubmit={startServerAndSave} method="dialog" class="modal-box">
+		<h3 class="font-bold text-lg">Warning:</h3>
+        <h4 class="text-lg">The server is either running or the console is active, continue?</h4>
+
+		<h2>warning settings</h2>
+		<select bind:value={showServerConsoleRunningDialogSelected} class="select">
+			<option value='all'>all</option>
+			<option value='console'>console</option>
+			<option value='server'>server</option>
+			<option value='none'>none</option>
+		</select>
+
+		<div class="modal-action">
+			<button class="btn btn-ghost btn-error" type="submit" value="cancel" formnovalidate>
+				Cancel
+			</button>
+			<button type="submit" class="btn btn-primary">Start anyways</button>
 		</div>
 	</form>
 </dialog>

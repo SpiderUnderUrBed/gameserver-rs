@@ -1,12 +1,12 @@
 import { metadata, object, unknown } from 'valibot';
 import { httpClient } from '../utils/http';
-import { get, writable } from 'svelte/store';
+import { get, writable, type Writable } from 'svelte/store';
 import type { Filters } from './settingsStore.svelte';
 import type { Filter } from '@lucide/svelte';
 
 //export const statusStore = writable<('manual', 'server'), ('up' | 'down' | 'unknown')>(('manual'), ('unknown'));
 export const statusStore = writable<'up' | 'down' | 'unknown'>('unknown');
-export const statusType = writable<'node-status' | 'server-keyword' | 'server-process' | 'manual-click'>('manual-click');
+export const statusType = writable<'node-status' | 'server-keyword' | 'server-process' | 'manual-click'>('server-process');
 
 export type ServerStatusMode = 'node' | 'server-keyword' | 'server-process';
 
@@ -25,6 +25,11 @@ type ServerData = {
 	location: string,
 	node: NodeData,
 	sandbox: boolean
+}
+
+export type ConsoleData = {
+	console_active: boolean,
+	server_status: string
 }
 
 export interface GetCurrentNodeResponse {
@@ -76,7 +81,7 @@ export class ServerConsoleState {
 		this.fetchIntegrations();
 		this.loadTopmostButtons();
 		this.connectWebSocket();
-		this.updateStatus('up', false);
+		this.updateStatus();
 
 		scrollHeight.subscribe(([height, scrollpos]) => {
 			//if (height - scrollpos < 400){
@@ -105,6 +110,14 @@ export class ServerConsoleState {
 			console.error(e);
 		}
 	}
+	public async consoleActive() : Promise<ConsoleData | undefined> {
+		try {
+			const resp = await httpClient.get(`/api/user/me/console`).json<ConsoleData>();
+			return resp;
+		} catch (err) {
+			return undefined;
+		}
+	}
 
 	public addConsoleEntry(entry: ConsoleEntry) {
 	    this.pendingEntries.push(entry);
@@ -116,9 +129,24 @@ export class ServerConsoleState {
 		}, 16);
 	}
 
+	public async getCurrentNode() : Promise<NodeData | undefined> {
+		try {
+			const resp = await httpClient.get(`/api/getcurrentnode`).json<NodeData>();
+			this.selectedNode = resp.nodename;
+			return resp;
+		} catch (err) {
+			return undefined;
+		}
+	}
+
 	public async fetchNodes() : Promise<NodeData[]> {
 		try {
 			const resp = await httpClient.get(`/api/nodes`).json<{ list?: { data: NodeData[] } }>();
+			let node_list = resp.list?.data ?? [];
+			let current_node = await this.getCurrentNode();
+			if (current_node !== undefined) {
+				node_list.push(current_node);
+			}
 			this.nodes = resp.list?.data ?? [];
 			return this.nodes;
 		} catch (err) {
@@ -158,18 +186,21 @@ export class ServerConsoleState {
 				const out = typeof payload === 'string' ? payload : JSON.stringify(payload);
 				console.log("message: " + out);
 				this.currentWsEntry.set(out);
-				if (this.correctMessage(out)) {
+				//if (this.correctMessage(out)) {
+					console.log("correct message");
 					const filtered = this.filterMessage(this.filters, this.cleanOutput(this.cleanJson(out)));
 					// TODO: consider if i want to keep the hardcoded filter for undefined, or fix wherever it
 					// might be coming from
 					if (filtered !== "" && filtered !== undefined && filtered !== "undefined") {
+						console.log("got past filtering");
 						this.addConsoleEntry({ type: 'output', text: filtered, count: 0 });
 					}
-				}
+				//}
 			});
 
-			this.ws.addEventListener('close', () => {
+			this.ws.addEventListener('close', (event) => {
 				this.isConnected = false;
+				console.log('WS close code:', event.code, 'reason:', event.reason, 'wasClean:', event.wasClean);
 				this.addConsoleEntry({
 					type: 'output', text: '[WS] disconnected',
 					count: 0
@@ -217,22 +248,6 @@ export class ServerConsoleState {
 		} else {
 			return message;
 		}
-	}
-	public correctMessage(input: unknown): boolean {
-		let output: unknown = input;
-
-		if (typeof input !== 'string') return true;
-		
-		try {
-			const parsed = JSON.parse(input);
-			if (parsed && typeof parsed === 'object' && 'authcode' in parsed) {
-				return false;
-			}
-		} catch {
-		}
-		
-		return true;
-
 	}
 
 	public cleanJson(input: unknown): string {
@@ -322,20 +337,31 @@ export class ServerConsoleState {
 		});
 	}
 
-	public async updateStatus(status: 'up' | 'down' | 'unknown', awaitFlag: boolean) {
-		if (get(statusType) == "manual-click") {
-			console.log(get(statusType));
-			statusStore.set(status);
-		}
-
+	public async getStatusEvent(status_type: 'node-status' | 'server-keyword' | 'server-process'): Promise<Writable<"up" | "down" | "unknown">> {
+		const store = writable<"up" | "down" | "unknown">("unknown");
+	
 		try {
-			const source = new EventSource(`/api/awaitserverstatus`);
+			const source = new EventSource(`/api/awaitstatus/${status_type}`);
 			source.onmessage = (event) => {
 				const data = event.data || 'unknown';
-				if (get(statusType) != "manual-click") {
-					statusStore.set(data);
-				}
-				//this.addConsoleEntry({ type: 'output', text: `[STATUS] ${data}` });
+				store.set(data);
+			};
+			source.onerror = () => {
+				source.close();
+			};
+		} catch (err) {
+			console.error('Error with the status event', err);
+		}
+
+		return store;
+	}
+
+	public async updateStatus() {
+		try {
+			const source = new EventSource(`/api/awaitstatus/${get(statusType)}`);
+			source.onmessage = (event) => {
+				const data = event.data || 'unknown';
+				statusStore.set(data);
 			};
 			source.onerror = () => {
 				source.close();
@@ -366,7 +392,7 @@ export class ServerConsoleState {
 	}
 
 	public async startServer() {
-		await this.updateStatus('up', true);
+		await this.updateStatus();
 		try {
 			await httpClient.post(`/api/startserver`, {
 				json: {}
@@ -381,7 +407,7 @@ export class ServerConsoleState {
 	}
 
 	public async stopServer() {
-		await this.updateStatus('down', true);
+		await this.updateStatus();
 		try {
 			await httpClient.post(`/api/stopserver`, {
 				json: {}
@@ -461,21 +487,7 @@ export class ServerConsoleState {
 
 	public async addNode(nodename: string, ip: string, nodetype: string) {
 		try {
-			const payload = {
-				element: {
-					kind: 'Node',
-					data: {
-						nodename,
-						ip,
-						nodetype,
-						nodestatus: { kind: 'enabled', data: null },
-						k8s_type: 'Unknown'
-					}
-				},
-				jwt: '',
-				require_auth: true
-			};
-			await httpClient.post(`/api/addnode`, { json: payload }).json();
+			await httpClient.post(`/api/addnode`, { json: { nodename, ip } }).json();
 			this.addConsoleEntry({
 				type: 'output', text: `Node added: ${nodename}`,
 				count: 0

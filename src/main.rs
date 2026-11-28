@@ -2,28 +2,37 @@
 // first imports are std ones
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt;
 use std::fmt::Debug;
-use std::io::ErrorKind;
+use std::pin::Pin;
+use std::task::Context;
+use std::task::Poll;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
-use crate::database::Database;
 // Axum is the routing framework, and the backbone to this project helping intergrate the backend with the frontend
 // and the general api, redirections, it will take form data and queries and make it easily accessible
 // I also use axum_login to take off alot of effort that would be required for authentication
-use crate::database::databasespec::{Filters, IntoServer, ServerMetadata};
-use crate::database::{DatabaseError, Element};
-use crate::filesystem::{execute_file_operation, FileOperations, TcpFileStream};
-use crate::filesystem::{FsType, send_multipart_over_broadcast};
+
+
+use crate::docker::BuildImageRequest;
+use crate::frontend_types::FrontendConsoleInfoResponse;
+use crate::frontend_types::FrontendUserCreateRequest;
+use crate::frontend_types::FrontendUserResponse;
+use crate::frontend_types::FullFrontendUserResponse;
+use crate::frontend_types::{FrontendChangeNodeRequest, FrontendNodeCreateRequest};
+// use crate::filesystem::{execute_file_operation, FileOperations, TcpFileStream};
+// use crate::filesystem::{FsType, send_multipart_over_broadcast};
 use crate::http::HeaderMap;
-use crate::kubernetes::verify_is_k8s_gameserver;
+use crate::kubernetes::{BuildDeploymentRequest, ListNodeInfoRequest};
 use crate::middleware::from_fn;
+use crate::orchestrator::kubernetes::{GetK8sTypeRequest, VerifyIsK8sGameserverRequest};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+
+use axum::http::header;
 use axum::Form;
 use axum::error_handling::HandleErrorLayer;
-use axum::extract::Multipart;
-use axum::extract::Query;
-use axum::extract::ws::Message as WsMessage;
-use axum::http::Uri;
+use axum::extract::{DefaultBodyLimit, Multipart};
 use axum::middleware::{self, Next};
 use axum::response::Redirect;
 use axum::response::Response;
@@ -51,183 +60,115 @@ use axum_oidc::OidcAuthLayer;
 use axum_oidc::OidcClaims;
 use axum_oidc::OidcClient;
 use axum_oidc::OidcLoginLayer;
-use axum_oidc::builder::RedirectUrl;
 use axum_oidc::error::MiddlewareError;
 use axum_oidc::handle_oidc_redirect;
-use axum_oidc::openidconnect;
 use axum_oidc::openidconnect::ClientId;
 use axum_oidc::openidconnect::ClientSecret;
 use axum_oidc::openidconnect::IssuerUrl;
 use axum_oidc::openidconnect::Scope;
-use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::FutureExt;
-use serde::de::{self, DeserializeOwned};
-use tokio::fs::File;
-use tokio::net::unix::pipe::Receiver;
-use tokio::sync::{RwLock, mpsc};
+
+use dashmap::DashMap;
+use general_networked_filesystem::core::{LsRequest};
+use general_networked_filesystem::wrapper::{Direction, FileSystemHandler};
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{RwLock, mpsc, watch};
 
 use rcon::Connection;
-use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceBuilder;
+use tower::layer::layer_fn;
+use tower::{Layer, Service, ServiceBuilder};
 
-use crate::database::Node;
-use crate::database::databasespec::Intergration;
-use crate::database::databasespec::NodeType;
-use crate::database::databasespec::NodesDatabase;
-use crate::database::databasespec::UserDatabase;
-use crate::database::databasespec::{Button, NodeStatus};
-use crate::database::databasespec::{
-    ButtonsDatabase, IntergrationsDatabase, K8sType, Server, ServerDatabase, Settings,
-    SettingsDatabase,
-};
-use crate::database::databasespec::UserPerm;
 
-use crate::http::header;
 // miscellancious imports, future traits are used because alot of the code is asyncronus and cant fully be contained in tokio
 // mime_guess as when I am serving the files, I need to serve it with the correct mime type
 // serde_json because I exchange alot of json data between the backend and frontend and to the gameserver
 // tokio because when working with alot of networking stuff and things that will take a indeterminent amount of time, async/await is the way to go (for better efficency too)
 // chrono for time, tower for cors (TODO:: use less permissive CORS due to potential security risks)
 // jsonwebtokens is standard when working with authentication, and bcrypt so I can use password hashs, I explain the authentication methods later
-use anyhow::anyhow;
 use async_trait::async_trait;
-use chrono::{Duration as OtherDuration, Utc};
 use futures_util::{sink::SinkExt, stream::StreamExt};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, TokenData, Validation, decode, encode};
+use jsonwebtoken::{DecodingKey, TokenData, Validation, decode};
 use mime_guess::from_path;
-use serde;
+// use serde;
+use futures_util::{stream, Stream};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use serial_test::serial;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::time::{Instant, interval, sleep};
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio::time::interval;
 use tokio::{
     fs as tokio_fs,
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::{Mutex, broadcast},
-    time::{Duration, timeout},
+    time::Duration,
 };
 use tower_http::cors::{Any as CorsAny, CorsLayer};
 
-use futures_util::task::Poll;
-use futures_util::{Stream, TryFutureExt, stream};
-
 use std::error::Error;
-use std::io::Error as IoError;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use sysinfo::System;
+use sysinfo::{System};
 
 static CONNECTION_COUNTER: AtomicUsize = AtomicUsize::new(0);
-static FORWARD_ALL_MESSAGES: bool = true;
-static LOG_NONFATAL_FORWARD_REQUESTS: bool = false;
 
-// For now I only restrict the json backend for running this without kubernetes
-// the json backend is only for testing in most cases, simple deployments would use full-stack feature flag
-// and you can use postgres manually with the database feature flag
-#[cfg(any(feature = "full-stack", feature = "database"))]
-mod database {
-    include!("pgdatabase.rs");
-}
-// TODO: consider if i want to have a varible that represents the database type enabled
-// static DATABASE_TYPE = "postgres";
-
-#[cfg(all(not(feature = "full-stack"), not(feature = "database")))]
-mod database {
-    include!("jsondatabase.rs");
-}
+mod database;
 
 // JsonDatabase is only something that would be unique to Json and not any other database managed by sqlx
 #[cfg(all(not(feature = "full-stack"), not(feature = "database")))]
-use database::JsonBackend;
+use database::database::JsonBackend;
 
 // Both database files and any more should have these structs
-use crate::database::databasespec::RetrieveElement;
-use database::ModifyElementData;
-use database::User;
+use database::database::{databasespec::{RetrieveElement, ModifyElementData, User, Node, DatabaseError, Element, UserPerm, NodeTimestamps, UserTimestamps,
+    NodesDatabase, UserDatabase, SettingsDatabase, ServerDatabase, ButtonsDatabase,IntergrationsDatabase, Button, Server, NodeEnabled, NodeType, Intergration, K8sType, Settings, Filters, ServerMetadata, K8sNode, UserSettings, UserType,
+    resolve_database_error_into_statuscode
+}, Database};
 
-mod extra;
-use extra::value_from_line;
+mod frontend_types;
+mod transport;
 
-mod filesystem;
-use filesystem::{
-    FileChunk, FileResponseMessage, FsEntry, FsItem, FsMetadata, RemoteFileSystem, TcpFs,
+use crate::transport::node_transport::{ConnectionHandler, ConsoleInterface};
+use crate::transport::node_transport::try_initial_connection;
+use crate::transport::node_transport::{
+    connect_to_server,
+};
+use crate::transport::node_transport_spec::{
+    ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable
 };
 
-// Docker AND kubernetes would be enabled with a standard deployment
-// as you wouldnt need the docker module (or the k8s module) for barebones testing
-#[cfg(feature = "full-stack")]
-mod docker;
 
-#[cfg(feature = "full-stack")]
-mod kubernetes;
+#[cfg(feature = "grpc_experimental")]
+use general_networked_filesystem::wrapper::IntoStream;
 
-// Main has to store the client, so I would remove the client here if this is not in a standard deployment in favor
-// of a dummy one
+// // Docker AND kubernetes would be enabled with a standard deployment
+// // as you wouldnt need the docker module (or the k8s module) for barebones testing
+mod orchestrator;
+pub use docker::local::DockerLocalRequest;
+pub use kubernetes::local::KubeLocalRequest;
+pub use orchestrator::docker;
+pub use orchestrator::kubernetes;
+
 #[cfg(feature = "full-stack")]
 use kube::Client;
 
-// build_docker_image and the functions from the kubernetes modules needs to be faked to make the compiler happy if this is not a standard deployment
-#[cfg(not(feature = "full-stack"))]
-mod docker {
-    pub async fn build_docker_image() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("This should not be running".into())
-    }
-}
-#[cfg(not(feature = "full-stack"))]
-mod kubernetes {
-    use crate::NodeAndTCP;
+#[cfg(feature = "full-stack")]
+use crate::orchestrator::kubernetes::local::K8sLocalClient;
 
-    pub async fn create_k8s_deployment(
-        _: &crate::Client,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Err("This should not be running".into())
-    }
-    pub async fn list_node_names(
-        _: crate::Client,
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        Err("This should not be running".into())
-    }
-    pub async fn list_node_info(
-        _: crate::Client,
-    ) -> Result<Vec<NodeAndTCP>, Box<dyn std::error::Error + Send + Sync>> {
-        Err("This should not be running".into())
-    }
-    pub async fn verify_is_k8s_gameserver(
-        _: crate::Client,
-        _: String,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(false)
-    }
-    pub async fn get_avalible_gameserver(
-        _: &crate::Client,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        Err("This should not be running in a non-k8s environemnt".into())
-    }
-    pub async fn verify_is_k8s_pod(
-        client: &crate::Client,
-        ip: String,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(false)
-    }
-    pub async fn verify_is_k8s_node(
-        client: &crate::Client,
-        ip: String,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        Ok(false)
-    }
+#[cfg(not(feature = "full-stack"))]
+#[derive(Clone)]
+pub struct K8sLocalClient {
+    pub k8s_client: Client,
+    pub docker_info: String,
 }
+
+use crate::orchestrator::transport::node_transport::{K8sRemoteClient, KubeRemoteRequest};
 
 // This part would potentially be removed later
 // I like these defaults for testing, and for the moment I doubt anyone would object
 // but at some point this will be removed in favor of testing with ENV varibles
 #[cfg(not(feature = "full-stack"))]
-static StaticTcpUrl: &str = "127.0.0.1:8082";
+static STATIC_NODE_URL: &str = "127.0.0.1:8082";
 
 #[cfg(not(feature = "full-stack"))]
-static StaticLocalUrl: &str = "127.0.0.1:8083";
+static STATIC_LOCAL_URL: &str = "127.0.0.1:8083";
 
 #[cfg(not(feature = "full-stack"))]
 static K8S_WORKS: bool = false;
@@ -236,11 +177,13 @@ static K8S_WORKS: bool = false;
 #[cfg(not(feature = "docker"))]
 static DOCKER_WORKS: bool = false;
 
-#[cfg(feature = "full-stack")]
-static StaticTcpUrl: &str = "gameserver-service:8080";
+static KUBE_ORCHESTRATOR_URL: &str = "gameserver-kube-orchestrator:8080";
 
 #[cfg(feature = "full-stack")]
-static StaticLocalUrl: &str = "127.0.0.1:8080";
+static STATIC_NODE_URL: &str = "gameserver-service:8080";
+
+#[cfg(feature = "full-stack")]
+static STATIC_LOCAL_URL: &str = "127.0.0.1:8080";
 
 // K8S_WORKS needs to be true in the case where the full stack is running and not if that is not the case
 // to avoid calling the dummy functions
@@ -253,7 +196,7 @@ static DOCKER_WORKS: bool = true;
 // dummy client and function
 #[cfg(not(feature = "full-stack"))]
 #[derive(Clone, Debug)]
-struct Client;
+pub struct Client;
 
 #[cfg(not(feature = "full-stack"))]
 impl Client {
@@ -297,8 +240,6 @@ const CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(2);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3);
 const CHANNEL_BUFFER_SIZE: usize = 32;
 
-const ALLOW_NONJSON_DATA: bool = false;
-
 // MessagePayload is how most data are exchanged between the gameserver, and the backend (sometimes the frontend)
 // TODO: Consider merging CommandPayload, and IncomingMessage, and their corrosponding metadata varients
 // (if i dont replace them with their metadata varients first), as originally I thought it would be good
@@ -323,19 +264,13 @@ struct MessagePayloadWithMetadata {
 // For very simple messages like pings that need no added complexity
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct SimpleMessage {
-    message: String
+    message: String,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct SimpleMesagePayload {
     message: String,
     authcode: String,
-}
-
-// A simple response message, no authorization needed, alhough the equivalent would be setting the authcode to 0 and making a custom type for this
-#[derive(Debug, Serialize)]
-struct ResponseMessage {
-    response: String,
 }
 
 // more modern version of incoming message, i only keep incomingMessage for now as it will take a bit of effort to change it all to support the new types
@@ -357,36 +292,40 @@ struct UnauthenticatedMessagePayload {
     message: String,
 }
 
-
+#[derive(Debug)]
 pub enum StreamResult {
+    Init,
     Done,
+    Active,
     Reconnect(String, String),
+    Error(Box<dyn Error + Send + Sync>)
 }
-
 
 // #[derive(PartialEq)]
 #[derive(Default)]
-struct NodeAndTCP {
+pub struct NodeWithConn {
     name: String,
     ip: String,
-    status: Status,
+    status: NodeStatus,
+    enabled: NodeEnabled,
     nodetype: NodeType,
     k8s_type: K8sType,
     gameserver: Value,
-    tcp_tx: Option<tokio::sync::broadcast::Sender<Vec<u8>>>,
-    tcp_rx: Option<tokio::sync::broadcast::Receiver<Vec<u8>>>,
+    timestamps: NodeTimestamps,
+    connection: Option<Arc<ConnectionHandler>>
 }
-impl Clone for NodeAndTCP {
-    fn clone(&self) -> NodeAndTCP {
-        NodeAndTCP {
+impl Clone for NodeWithConn {
+    fn clone(&self) -> NodeWithConn {
+        NodeWithConn {
             name: self.name.clone(),
             ip: self.ip.clone(),
             nodetype: self.nodetype.clone(),
             status: self.status.clone(),
+            enabled: self.enabled.clone(),
             gameserver: self.gameserver.clone(),
-            tcp_tx: self.tcp_tx.clone(),
-            tcp_rx: self.tcp_tx.as_ref().map(|tx| tx.subscribe()),
             k8s_type: self.k8s_type.clone(),
+            connection: self.connection.clone(),
+            timestamps: NodeTimestamps::default(),
         }
     }
 }
@@ -401,17 +340,17 @@ enum MetadataTypes {
         providertype: String,
         location: String,
         sandbox: bool,
-        server_metadata: ServerMetadata
+        server_metadata: Option<ServerMetadata>,
     },
     Filter(Filters),
     DeleteServerFiles(bool),
     DeleteServer {
-        delete_server_name: String, 
-        delete_server_files: bool
+        delete_server_name: String,
+        delete_server_files: bool,
     },
     // TODO: remove these types in favor of explicit handling
     String(String),
-    Boolean(bool)
+    Boolean(bool),
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -422,8 +361,9 @@ enum IntegrationCommands {
 }
 
 #[derive(Clone)]
-enum Clients {
-    K8s(Client),
+enum OrchestratorClients {
+    K8sLocal(K8sLocalClient),
+    K8sRemote(K8sRemoteClient),
     Docker(String),
     None,
 }
@@ -434,10 +374,7 @@ pub struct InnerData {
     data: String,
     #[serde(rename = "type")]
     message_type: String,
-    authcode: String,
 }
-
-
 
 #[derive(Debug, Serialize)]
 pub struct SignInResponse {
@@ -456,7 +393,6 @@ struct Statistics {
 pub struct List {
     list: ApiCalls,
 }
-
 
 // May be redundant, but this is a struct for incoming messages
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -490,13 +426,13 @@ struct SrcAndDest {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct OidcAdditionalClaims {
-    #[serde(default)]
-    user_perms: Option<Vec<UserPerm>>
+    user_perms: Option<Vec<UserPerm>>,
+    user_settings: Option<UserSettings>,
+    persist: bool
 }
 
 impl axum_oidc::openidconnect::AdditionalClaims for OidcAdditionalClaims {}
 impl axum_oidc::AdditionalClaims for OidcAdditionalClaims {}
-
 
 // Some common api calls which is just what might get exchanged between the frontend and backend via api
 // this is needed rather than a bunch of structs or however else I might do it because in some cases I might not know what api call to expect
@@ -518,10 +454,9 @@ enum ApiCalls {
     ButtonDataList(Vec<Button>),
     IncomingMessage(IncomingMessage),
     IncomingMessageWithMetadata(IncomingMessageWithMetadata),
-    FileDataList(Vec<FsItem>),
+    // FileDataList(Vec<FsItem>),
     Node(Node),
-    FileOperations(FileOperations)
-    // FileMoveOperation(String),
+    //FileOperations(FileOperations), // FileMoveOperation(String),
     // FileCopyOperation(String),
     // FileZipOperation(String),
     // FileUnzipOperation(String),
@@ -552,8 +487,14 @@ enum ApiCalls {
 //     require_auth: String,
 //     api_call: ApiCalls
 // }
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
-enum Status {
+// pub enum NodeStatus {
+//     Down,
+//     Connecting,
+//     Connected
+// }
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub enum CommonStatus {
     Unknown,
     Up,
     Healthy,
@@ -562,777 +503,149 @@ enum Status {
     Unhealthy,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub enum NodeStatus {
+    Unknown,
+    Connected,
+    Healthy,
+    Disconnecting,
+    #[default]
+    Disconnected,
+    Unhealthy,
+}
+impl Into<CommonStatus> for NodeStatus {
+    fn into(self) -> CommonStatus {
+        match self {
+            NodeStatus::Unknown => CommonStatus::Unknown,
+            NodeStatus::Connected => CommonStatus::Up,
+            NodeStatus::Healthy => CommonStatus::Healthy,
+            NodeStatus::Disconnecting => CommonStatus::Down,
+            NodeStatus::Disconnected => CommonStatus::Down,
+            NodeStatus::Unhealthy => CommonStatus::Unhealthy,
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub enum ServerStatus {
+    Unknown,
+    Up,
+    Healthy,
+    #[default]
+    Down,
+    // Stopping,
+    Unhealthy,
+}
+
+impl Into<CommonStatus> for ServerStatus {
+    fn into(self) -> CommonStatus {
+        match self {
+            ServerStatus::Unknown => CommonStatus::Unknown,
+            ServerStatus::Up => CommonStatus::Up,
+            ServerStatus::Healthy => CommonStatus::Healthy,
+            ServerStatus::Down => CommonStatus::Down,
+            ServerStatus::Unhealthy => CommonStatus::Unhealthy,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Intention {
+    Stopping,
+    Netrual,
+    Starting
+}
+
+#[derive(Clone, Debug)]
+enum ConnectionStatus {
+    Connected,
+    None
+}
+
+#[derive(Clone)]
+pub struct UserClient {
+    current_observing_process: Option<String>,
+    open_websockets: Arc<AtomicUsize>,
+    // listen_server_event: Arc<watch::Sender<ListenServerEvent>>,
+    server_change_event: Arc<Notify>,
+    // server_connection: Option<broadcast::Sender<String>>,
+    // cached_status_type: (watch::Sender<String>, watch::Receiver<String>),
+    connection_status: watch::Sender<ConnectionStatus>
+}
+pub trait Logger {
+
+}
+
+enum LoggingStatus {
+    None,
+}
+// enum UserPollingEvent {
+//     Remove(i128),
+//     Add(i128),
+//     None
+// }
+// enum ServerState {
+//     Up
+// }
+#[derive(Debug)]
+pub enum StatusMethod {
+    Poll,
+    OnUpdate,
+    None
+}
+
+#[derive(Clone)]
+pub struct ServerProcesses {
+    name: String,
+    logging_status: watch::Sender<LoggingStatus>,
+    logger: Option<Arc<Box<dyn Logger + Send + Sync>>>,
+    observing_users: Arc<AtomicUsize>,
+    // console_in: Option<UnboundedSender<Vec<u8>>>,
+    // console_out: Option<ConsoleStdout>,
+    change_console_event: Arc<Notify>,
+    console_interface: ConsoleInterface,
+    poll_server_event: Arc<Notify>,
+    rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
+    // polling_active: bool,
+    status_method: watch::Sender<StatusMethod>,
+    status: ServerStatus,
+    intention: watch::Sender<Intention>
+    // user_polling_event: watch::Sender<UserPollingEvent>
+}
+
+#[derive(Clone, Debug)]
+pub enum ServerCheckEvent {
+    Add(String),
+    Remove(String),
+
+    Clear,
+    None
+} 
+
 // AppState, this is a global struct which will be used to store data needed across the application like in routes and etc
 // which includes the sender and reciver to the tcp connection for gameserver, the websocket sender (receiver only needs to be managed by its own handler)
 // the base path like if all the routes are prefixed with something like /gameserver-rs which is the default for my testing deployment, and database as its needed frequently
 // for user information and etc
 // #[derive(Default)]
+#[derive(Clone)]
 pub struct AppState {
-    tcp_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-    tcp_rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
-    cancel_current_conn: CancellationToken,
-    tcp_conn_status: Status,
-    internal_rx: Option<broadcast::Receiver<Vec<u8>>>,
-    internal_tx: Option<broadcast::Sender<Vec<u8>>>,
-    additonal_node_tcp: Vec<NodeAndTCP>,
-    current_node: NodeAndTCP,
-    ws_tx: broadcast::Sender<String>,
+    // tx: tokio::sync::broadcast::Sender<Vec<u8>>,
+    // rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
+    additonal_nodes: DashMap<String, NodeWithConn>,
+    current_node: Option<NodeWithConn>,
+    user_clients: Arc<DashMap<i128, Arc<RwLock<UserClient>>>>,
+    // ws_tx: broadcast::Sender<String>,
+    // server_start_event: Arc<Notify>,
+    //ws_rx: broadcast::Receiver<String>,
+    // server_console: Option<broadcast::Sender<String>>,
+    server_processes: Arc<DashMap<String, Arc<ArcSwap<ServerProcesses>>>>,
+    server_check_event: watch::Sender<ServerCheckEvent>,
     base_path: String,
-    client: Clients,
-    database: database::Database,
-    cached_status_type: String,
-    rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
-    current_server: Option<Server>,
-    lock: bool
+    client: OrchestratorClients,
+    database: database::database::Database,
+    lock: Arc<AtomicBool>,
+    filesystem: FileSystemHandler, // filesystem: Option<RemoteFileSystem<TcpFs>>
 }
-impl Default for AppState {
-    fn default() -> Self {
-        let (ws_tx, _) = broadcast::channel::<String>(CHANNEL_BUFFER_SIZE);
-        let (tcp_tx, tcp_rx) = broadcast::channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
-        let tcp_url = get_env_var_or_arg("TCPURL", Some(StaticTcpUrl.to_string())).unwrap();
-        Self {
-            tcp_tx,
-            tcp_rx,
-            cancel_current_conn: Default::default(),
-            tcp_conn_status: Default::default(),
-            internal_rx: Default::default(),
-            internal_tx: Default::default(),
-            additonal_node_tcp: Default::default(),
-            current_node: Default::default(),
-            ws_tx,
-            base_path: Default::default(),
-            client: Clients::None,
-            database: Database::new(None),
-            cached_status_type: Default::default(),
-            rcon_connection: Default::default(),
-            current_server: Default::default(),
-            lock: false,
-        }
-    }
-}
-
-impl Clone for AppState {
-    fn clone(&self) -> Self {
-        AppState {
-            tcp_tx: self.tcp_tx.clone(),
-            tcp_rx: self.tcp_rx.resubscribe(),
-            cancel_current_conn: self.cancel_current_conn.clone(),
-            internal_rx: self.internal_rx.as_ref().map(|r| r.resubscribe()),
-            internal_tx: self.internal_tx.clone(),
-            ws_tx: self.ws_tx.clone(),
-            base_path: self.base_path.clone(),
-            client: self.client.clone(),
-            current_node: self.current_node.clone(),
-            database: self.database.clone(),
-            tcp_conn_status: Status::Unknown,
-            additonal_node_tcp: self
-                .additonal_node_tcp
-                .iter()
-                .map(|node| NodeAndTCP {
-                    name: node.name.clone(),
-                    ip: node.ip.clone(),
-                    tcp_tx: node.tcp_tx.clone(),
-                    tcp_rx: {
-                        if let Some(tcp_rx) = &node.tcp_rx {
-                            Some(tcp_rx.resubscribe())
-                        } else {
-                            None
-                        }
-                    },
-                    nodetype: node.nodetype.clone(),
-                    status: node.status.clone(),
-                    gameserver: node.gameserver.clone(),
-                    k8s_type: node.k8s_type.clone(),
-                })
-                .collect(),
-            cached_status_type: String::new(),
-            rcon_connection: self.rcon_connection.clone(),
-            current_server: self.current_server.clone(),
-            lock: self.lock.clone(),
-        }
-    }
-}
-
-// for the initial connection attempt, which will determine if possibly I would need to create the container and deployment upon failure
-// i will use rusts 'timeout' for x interval determined with CONNECTION_TIMEOUT
-async fn attempt_connection(
-    tcp_url: String,
-) -> Result<TcpStream, Box<dyn std::error::Error + Send + Sync>> {
-    timeout(CONNECTION_TIMEOUT, TcpStream::connect(tcp_url))
-        .await?
-        .map_err(Into::into)
-}
-
-// What this does is that it will go over the lines retrived from the TCP stream
-// and try parsing them into serveral objects, then it will put them in ConsoleData for it to be extracted and processed
-// individually again 
-// (Sometimes the data sent is weird so this is why i do this intermediary step rather than directly processing things)
-async fn get_all_stream_data_parsed(line_content: &str) -> Result<Vec<Value>, serde_json::Error> {
-    let mut final_data = vec![];
-
-    let list_parsed: Vec<Result<List, serde_json::Error>> =
-        value_from_line::<List, _>(line_content, |line| line.contains("\"list\"")).await;
-
-    let mut list_values: Vec<Value> = vec![];
-    for item in list_parsed {
-        if let Ok(list_item) = item {
-            let serialized = serde_json::to_string(&list_item)?;
-            if let Ok(seralized_value) = serde_json::to_value(ConsoleData {
-                data: serialized,
-                r#type: "list_item".to_string(),
-                authcode: "0".to_string(),
-            }) {
-                if !list_values.contains(&seralized_value) {
-                    list_values.push(seralized_value)
-                }
-            }
-        }
-    }
-    final_data.extend(list_values.clone());
-
-    let mut list_lines: Vec<String> = list_values
-        .iter()
-        .map(|v| {
-            serde_json::to_string(v.get("data").clone().unwrap_or(&Value::Null))
-                .unwrap_or(String::new())
-        })
-        .collect();
-
-    let console_parsed: Vec<Result<ConsoleData, serde_json::Error>> =
-        value_from_line::<ConsoleData, _>(line_content, |line| !line.contains("\"list\"")).await;
-
-    let mut console_values: Vec<Value> = vec![];
-    
-    for item in console_parsed {
-        if let Ok(data) = item {
-            if !list_lines.contains(&data.data) {
-                if let Ok(seralized_value) = serde_json::to_value(data) {
-                    console_values.push(seralized_value);
-                }
-            }
-        }
-    }
-    final_data.extend(console_values);
-
-    if let Ok(value) = serde_json::from_str::<Value>(line_content){
-        if let (Some(_), Some(_), Some(_)) = (
-            value.get("start_keyword").and_then(|v| v.as_str()),
-            value.get("stop_keyword").and_then(|v| v.as_str()),
-            value.get("name").and_then(|v| v.as_str()),
-        ) {
-            final_data.push(
-                serde_json::to_value(ConsoleData {
-                    authcode: "0".to_string(),
-                    data: serde_json::to_string(&value).unwrap_or("".to_string()),
-                    r#type: "info".to_string(),
-                }).unwrap()
-            )
-        }
-    }
-
-    let message_parsed: Vec<Result<MessagePayload, serde_json::Error>> =
-        value_from_line::<MessagePayload, _>(line_content, |line| !line.contains("\"list\"")).await;
-
-    let mut message_values: Vec<Value> = vec![];
-    for item in message_parsed {
-        if let Ok(data) = item {
-            if let Ok(seralized_value) = serde_json::to_value(data) {
-                if !message_values.contains(&seralized_value) {
-                    message_values.push(seralized_value)
-                }
-            }
-        }
-    }
-    final_data.extend(message_values);
-
-    let src_and_dest_parsed: Vec<Result<SrcAndDest, serde_json::Error>> =
-        value_from_line::<SrcAndDest, _>(line_content, |line| line.contains("\"src\"")).await;
-
-    let mut src_and_dest_values: Vec<Value> = vec![];
-    for item in src_and_dest_parsed {
-        if let Ok(data) = item {
-            if let Ok(serialized_value) = serde_json::to_value(data) {
-                if !src_and_dest_values.contains(&serialized_value) {
-                    src_and_dest_values.push(serialized_value);
-                }
-            }
-        }
-    }
-    final_data.extend(src_and_dest_values);
-
-    let simple_messages_parsed: Vec<Result<SimpleMessage, serde_json::Error>> =
-        value_from_line::<SimpleMessage, _>(line_content, |line| line.contains("\"message\"")).await;
-
-    let mut simple_messages_values: Vec<Value> = vec![];
-    for item in simple_messages_parsed {
-        if let Ok(data) = item {
-            if let Ok(serialized_value) = serde_json::to_value(data) {
-                if !simple_messages_values.contains(&serialized_value) {
-                    simple_messages_values.push(serialized_value);
-                }
-            }   
-        }
-    };
-    final_data.extend(simple_messages_values);
-
-    let integration_parsed: Vec<Result<IntegrationCommands, serde_json::Error>> =
-        value_from_line::<IntegrationCommands, _>(line_content, |line| line.contains("\"kind\""))
-            .await;
-
-    let mut integration_values: Vec<Value> = vec![];
-    for item in integration_parsed {
-        if let Ok(data) = item {
-            if let Ok(serialized_value) = serde_json::to_value(data) {
-                if !integration_values.contains(&serialized_value) {
-                    integration_values.push(serialized_value);
-                }
-            }
-        }
-    }
-
-    final_data.extend(integration_values);
-    return Ok(final_data);
-}
-
-// Deserializes all the values which has previously been serialized and processed individually
-// rationale for this extra step is explained above
-async fn handle_all_stream_values(
-    arc_state: Arc<RwLock<AppState>>,
-    value: Value,
-    ws_tx: &broadcast::Sender<String>,
-    ip: &str,
-    server_start_keyword: &mut String,
-    server_stop_keyword: &mut String,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    if let Ok(payload) = serde_json::from_value::<MessagePayload>(value.clone()) {
-    //     if payload.message == "end_conn" {
-    //         println!("Ending current connection");
-    //         let mut state_guard = arc_state.write().await;
-    //         state_guard.tcp_conn_status = Status::Down;
-    //         return Ok(true);
-    // } else 
-    if payload.r#type == "server_state" {
-            let mut state_guard = arc_state.write().await;
-            let sent_status = payload.message.parse().unwrap_or(false);
-            state_guard.current_node.status = match sent_status {
-                true => Status::Up,
-                false => Status::Down,
-            };
-        }
-    }
-
-    if let Ok(data_clone) = serde_json::from_value::<SimpleMessage>(value.clone()) {
-        if data_clone.message == "pong" {
-            let state_guard: tokio::sync::RwLockWriteGuard<'_, AppState> = arc_state.write().await;
-            let ping_message = MessagePayload {
-                r#type: "status".to_string(),
-                message: "ping_ok".to_string(),
-                authcode: "0".to_string(),
-            };
-            let _ = state_guard.ws_tx.send(serde_json::to_string(&ping_message).unwrap());
-        }
-    }
-
-    if let Ok(data_clone) = serde_json::from_value::<ConsoleData>(value.clone()) {
-        if let Ok(inner_value) = serde_json::from_str::<serde_json::Value>(&data_clone.data) {
-            if let (Some(start_kw), Some(stop_kw), Some(name)) = (
-                inner_value.get("start_keyword").and_then(|v| v.as_str()),
-                inner_value.get("stop_keyword").and_then(|v| v.as_str()),
-                inner_value.get("name").and_then(|v| v.as_str()),
-            ) {
-                *server_start_keyword = start_kw.to_string();
-                *server_stop_keyword = stop_kw.to_string();
-                let mut state_guard = arc_state.write().await;
-                if let Some(current_server) = &mut state_guard.current_server {
-                    if current_server.servername.is_empty() {
-                        current_server.servername = name.to_string();
-                    }
-                }
-            }
-        }
-
-        if data_clone.data.contains("\"type\":\"command\"") {
-            if let Ok(inner_msg) = serde_json::from_str::<MessagePayload>(&data_clone.data) {
-                if inner_msg.r#type == "command" {
-                    let (client_option, database) = {
-                        let state_guard = arc_state.read().await;
-                        (state_guard.client.clone(), state_guard.database.clone())
-                    };
-
-                    if let Ok(nodes) = database.fetch_all_nodes().await {
-                        let node_status = if let Clients::K8s(client) = client_option {
-                            let client_clone = client.clone();
-                            let ip_clone = ip.to_string();
-                            match tokio::time::timeout(
-                                std::time::Duration::from_millis(100),
-                                verify_is_k8s_gameserver(client_clone, ip_clone),
-                            )
-                            .await
-                            {
-                                Ok(Ok(true)) => NodeStatus::ImmutablyEnabled,
-                                _ => NodeStatus::Enabled,
-                            }
-                        } else {
-                            NodeStatus::Enabled
-                        };
-
-                        let node = Node {
-                            ip: ip.to_string(),
-                            nodename: inner_msg.message,
-                            nodetype: {
-                                let state_guard = arc_state.read().await;
-                                if let Clients::K8s(client) = &state_guard.client {
-                                    if kubernetes::verify_is_k8s_gameserver(
-                                        client.clone(),
-                                        ip.to_string(),
-                                    )
-                                    .await?
-                                    {
-                                        NodeType::Inbuilt
-                                    } else {
-                                        NodeType::Custom
-                                    }
-                                } else {
-                                    NodeType::Custom
-                                }
-                            },
-                            nodestatus: node_status,
-                            k8s_type: {
-                                let state_guard = arc_state.read().await;
-                                if let Clients::K8s(client) = &state_guard.client {
-                                    if kubernetes::verify_is_k8s_gameserver(
-                                        client.clone(),
-                                        ip.to_string(),
-                                    )
-                                    .await?
-                                    {
-                                        if kubernetes::verify_is_k8s_pod(client, ip.to_string())
-                                            .await?
-                                        {
-                                            K8sType::Pod
-                                        } else if kubernetes::verify_is_k8s_node(
-                                            client,
-                                            ip.to_string(),
-                                        )
-                                        .await?
-                                        {
-                                            K8sType::Node
-                                        } else {
-                                            K8sType::Unknown
-                                        }
-                                    } else {
-                                        K8sType::None
-                                    }
-                                } else {
-                                    K8sType::Unknown
-                                }
-                            },
-                        };
-
-                        if !nodes
-                            .iter()
-                            .any(|n| n.ip == node.ip && n.nodename == node.nodename)
-                        {
-                            let _ = database
-                                .create_nodes_in_db(ModifyElementData {
-                                    element: Element::Node(node),
-                                    jwt: "".to_string(),
-                                    require_auth: false,
-                                })
-                                .await;
-                        }
-                    }
-                }
-            }
-        }
-
-        if data_clone.data.contains("\"type\":\"stdout\"") {
-            if let Ok(output_msg) = serde_json::from_str::<serde_json::Value>(&data_clone.data) {
-                if let Some(server_output) = output_msg.get("data").and_then(|v| v.as_str()) {
-                    if !server_start_keyword.is_empty()
-                        && server_output.contains(&*server_start_keyword)
-                    {
-                        let _ = ws_tx.send("Server is ready for connections!".to_string());
-                        let mut state_guard = arc_state.write().await;
-                        state_guard.current_node.status = Status::Up;
-                    } else if !server_stop_keyword.is_empty()
-                        && server_output.contains(&*server_stop_keyword)
-                    {
-                        let mut state_guard = arc_state.write().await;
-                        state_guard.current_node.status = Status::Down;
-                    }
-                    let _ = ws_tx.send(server_output.to_string());
-                }
-            }
-        }
-
-        if !data_clone.data.contains("\"type\":\"stdout\"")
-            && !data_clone.data.contains("\"type\":\"command\"")
-        {
-            let _ = ws_tx.send(data_clone.data.clone());
-        }
-    }
-
-    if FORWARD_ALL_MESSAGES {
-        match serde_json::to_string(&value) {
-            Ok(string) => {
-                if let Err(err) = ws_tx.send(string) {
-                    if LOG_NONFATAL_FORWARD_REQUESTS {
-                        eprintln!("Failed to send request over broadcast: {} (not fatal)", err);
-                    }
-                }
-            }
-            Err(err) => eprintln!("Failed to serialize request: {}", err),
-        }
-    }
-
-    Ok(false)
-}
-
-pub async fn handle_stream(
-    arc_state: Arc<RwLock<AppState>>,
-    rx: &mut tokio::sync::broadcast::Receiver<Vec<u8>>,
-    stream: &mut TcpStream,
-    ws_tx: broadcast::Sender<String>,
-    mut internal_stream: Option<broadcast::Receiver<Vec<u8>>>,
-) -> Result<StreamResult, Box<dyn std::error::Error + Send + Sync>> {
-    let ip = stream.peer_addr()?.to_string();
-    let (reader, mut writer) = stream.split();
-    let mut buf_reader = BufReader::new(reader);
-    let mut buf = vec![0u8; 4096];
-    let mut lines = buf_reader.lines();
-
-    let mut server_start_keyword = String::new();
-    let mut server_stop_keyword = String::new();
-
-    let initial_node_password: String =
-        get_env_var_or_arg("INITIAL_NODE_PASSWORD", Some(String::default())).unwrap();
-    let auth_msg = serde_json::to_string(&AuthTcpMessage {
-        password: initial_node_password,
-    })? + "\n";
-    writer.write_all(auth_msg.as_bytes()).await?;
-
-    let capability_msg = serde_json::to_string(&List {
-        list: ApiCalls::Capabilities(vec!["all".to_string()]),
-    })? + "\n";
-    writer.write_all(capability_msg.as_bytes()).await?;
-
-    for command in &["server_data", "server_name"] {
-        let cmd_msg = serde_json::to_string(&MessagePayload {
-            r#type: "command".to_string(),
-            message: command.to_string(),
-            authcode: "0".to_string(),
-        })? + "\n";
-        writer.write_all(cmd_msg.as_bytes()).await?;
-    }
-
-    async fn process_stream_data(
-        raw_data: &[u8],
-        arc_state: &Arc<RwLock<AppState>>,
-        ws_tx: &broadcast::Sender<String>,
-        ip: &str,
-        server_start_keyword: &mut String,
-        server_stop_keyword: &mut String,
-    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-        {
-            let state_guard = arc_state.read().await;
-            let _ = state_guard.tcp_tx.send(raw_data.to_vec());
-        }
-
-        if let Ok(text) = std::str::from_utf8(raw_data) {
-            let line_content = text.trim();
-            if line_content.is_empty() {
-                return Ok(false);
-            }
-
-            let final_data: Vec<Value> = get_all_stream_data_parsed(line_content).await?;
-
-            for value in final_data.iter() {
-                let should_break = handle_all_stream_values(
-                    arc_state.clone(),
-                    value.clone(),
-                    ws_tx,
-                    ip,
-                    server_start_keyword,
-                    server_stop_keyword,
-                )
-                .await?;
-                if should_break {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    let state = arc_state.write().await;
-    let cloned_token = state.cancel_current_conn.clone();
-    drop(state);
-
-    loop {
-        if let Some(ref mut internal_rx) = internal_stream {
-            tokio::select! {
-                read_result = lines.next_line() => {
-                    match read_result {
-                        Ok(Some(line)) => {
-                            let raw = line.as_bytes();
-                            if process_stream_data(
-                                raw, &arc_state, &ws_tx, &ip,
-                                &mut server_start_keyword, &mut server_stop_keyword,
-                            ).await? {
-                                break;
-                            }
-                        }
-                        Ok(None) => {
-                            break
-                        },
-                        Err(e) => {
-                            return Err(e.into())
-                        },
-                    }
-                },
-                _ = cloned_token.cancelled() => {
-                    let _ = writer.shutdown().await;
-                    break;
-                }
-                internal_result = internal_rx.recv() => {
-                    if let Ok(raw_data) = internal_result {
-                        if process_stream_data(
-                            &raw_data, &arc_state, &ws_tx, &ip,
-                            &mut server_start_keyword, &mut server_stop_keyword,
-                        ).await? {
-                            break;
-                        }
-                    }
-                }
-                broadcast_result = rx.recv() => {
-                    match broadcast_result {
-                        Ok(data) => {
-                            writer.write_all(&data).await?;
-                            writer.write_all(b"\n").await?;
-                            writer.flush().await?;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-        } else {
-            tokio::select! {
-                read_result = lines.next_line() => {
-                    match read_result {
-                        Ok(Some(line)) => {
-                            let raw = line.as_bytes();
-                            if process_stream_data(
-                                raw, &arc_state, &ws_tx, &ip,
-                                &mut server_start_keyword, &mut server_stop_keyword,
-                            ).await? {
-                                break;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                broadcast_result = rx.recv() => {
-                    match broadcast_result {
-                        Ok(data) => {
-                            writer.write_all(&data).await?;
-                            writer.write_all(b"\n").await?;
-                            writer.flush().await?;
-                        }
-                        Err(_) => {}
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(StreamResult::Done)
-}
-
-// does the connection to the tcp server, wether initial or not, on success it will pass it off to the dedicated handler for the stream
-pub async fn connect_to_server(
-    arc_state: Arc<RwLock<AppState>>,
-    mut tcp_url: String,
-    ws_tx: broadcast::Sender<String>,
-    end_if_timeout: bool,
-    block_with_stream: bool,
-) -> Result<SocketAddr, Box<dyn Error + Send + Sync>> {
-    let mut last_peer: Option<SocketAddr> = None;
-
-    loop {
-        let mut rx = {
-            let state = arc_state.read().await;
-            state.tcp_tx.subscribe()
-        };
-        let internal_stream = {
-            let state = arc_state.read().await;
-            state.internal_rx.as_ref().map(|r| r.resubscribe())
-        };
-
-        let deadline = Instant::now() + CONNECTION_TIMEOUT;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("overall connect timeout".into());
-        }
-
-        match timeout(remaining, TcpStream::connect(&tcp_url)).await {
-            Ok(Ok(mut stream)) => {
-                let peer = stream.peer_addr()?;
-                last_peer = Some(peer);
-
-                {
-                    let mut state_guard = arc_state.write().await;
-                    state_guard.cancel_current_conn = CancellationToken::new();
-                    state_guard.tcp_conn_status = Status::Up;
-                }
-                
-                let result = if !block_with_stream {
-                    handle_stream(
-                        Arc::clone(&arc_state),
-                        &mut rx,
-                        &mut stream,
-                        ws_tx.clone(),
-                        internal_stream,
-                    )
-                    .await
-                } else {
-                    handle_stream(
-                        Arc::clone(&arc_state),
-                        &mut rx,
-                        &mut stream,
-                        ws_tx.clone(),
-                        internal_stream,
-                    )
-                    .await
-                };
-
-                match result {
-                    Ok(StreamResult::Reconnect(new_ip, new_name)) => {
-                        println!("Reconnecting to {} ({})", new_name, new_ip);
-                        {
-                            let mut state = arc_state.write().await;
-                            state.current_node = NodeAndTCP {
-                                name: new_name,
-                                ip: new_ip.clone(),
-                                ..Default::default()
-                            };
-                            let node_state_bytes = serde_json::to_vec(&MessagePayload {
-                                r#type: "command".to_string(),
-                                message: "server_state".to_string(),
-                                authcode: "0".to_string(),
-                            })
-                            .unwrap_or_default();
-                            if let Some(tx) = &state.internal_tx {
-                                let _ = tx.send(node_state_bytes);
-                            }
-                        }
-                        tcp_url = new_ip;
-                        continue;
-                    }
-                    Ok(StreamResult::Done) => {
-                        return Ok(last_peer.unwrap_or(peer));
-                    }
-                    Err(e) => {
-                        eprintln!("handle_stream error: {}", e);
-                        // Fall through to retry delay
-                    }
-                }
-            }
-            Ok(Err(e)) => {
-                eprintln!("TCP connect error: {}", e);
-                let mut state_guard = arc_state.write().await;
-                if let Some(tx) = &state_guard.internal_tx {
-                    let _ = tx.send("end_conn".into());
-                }
-                state_guard.tcp_conn_status = Status::Down;
-            }
-            Err(_) => {
-                let mut state_guard = arc_state.write().await;
-                state_guard.tcp_conn_status = Status::Down;
-                eprintln!("TCP connect timed out");
-                if end_if_timeout {
-                    return Err("connection attempt timed out".into());
-                }
-            }
-        }
-
-        sleep(CONNECTION_RETRY_DELAY).await;
-    }
-}
-
-// this is where it determines wether or not to try and create the container and deployment, as attempt_connection itself is used in various diffrent contexts (like it will constantly
-// try to connect upon failing but it should not try to create the container and deployment every time it fails)
-// I use anyhow here because it saves me having to try and downcast the error type
-async fn try_initial_connection(
-    conn_attempts: u64,
-    conn_timeout: u64,
-    create_handler: bool,
-    state: &Arc<RwLock<AppState>>,
-    tcp_url: String,
-    ws_tx: &broadcast::Sender<String>,
-    tcp_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-) -> Result<(), anyhow::Error> {
-    let mut final_error = anyhow!(String::new());
-    for _ in 0..conn_attempts {
-        match attempt_connection(tcp_url.clone()).await {
-            Ok(mut stream) => {
-                println!("Initial connection succeeded!");
-                // note, possibly I wont ever need to create a handler from the test of the intial connection
-                // TODO: think about removing create_handler and just never create a handler here
-                // I was considering to return the handler from here, but it wouldnt make sense to add that complexity
-                // when I only create the initial tcp stream within the main function, it would involve either a thread here, or in the main function
-                // and i rather keep this function focused on testing the connection (there might be a very NICHE case for making a handler here, but if there isnt ill remove it)
-                if create_handler {
-                    let (_, temp_rx) =
-                        tokio::sync::broadcast::channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
-                    let mut temp_rx = temp_rx;
-
-                    let stream_result = handle_stream(
-                        state.clone(),
-                        &mut temp_rx,
-                        &mut stream,
-                        ws_tx.clone(),
-                        None,
-                    )
-                    .await;
-                    if stream_result.is_ok() {
-                        println!("Stream finished");
-                        return Ok(());
-                    } else {
-                        final_error = anyhow!(stream_result.err().unwrap())
-                    }
-                } else {
-                    return Ok(());
-                }
-            }
-            Err(e) => {
-                eprintln!("Initial connection failed: {}", e);
-            }
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    Err(final_error)
-}
-/*
-    let handle = tokio::spawn(async move {
-        let mut temp_rx = temp_rx;
-        handle_stream(
-            state_clone,
-            &mut temp_rx,
-            &mut stream,
-            ws_tx_clone,
-            None,
-        )
-        .await
-    });
-
-    match handle.await {
-        Ok(Ok(_)) => break,
-        Ok(Err(e)) => final_error = e,
-        Err(e) => final_error = Box::new(e),
-    }
-*/
 
 // Looks for a env varible, if its not found, try the specified default, if none is found it will use the default of whatever that type is
 fn get_env_var_or_arg<T>(env_var: &str, default: Option<T>) -> Option<T>
@@ -1345,29 +658,295 @@ where
         .or(default)
 }
 
-async fn ensure_admin_user(database: Database){
+async fn ensure_admin_user(database: Database) -> Result<(), Box<dyn Error + Send + Sync>> {
     let enable_admin_user = std::env::var("ENABLE_ADMIN_USER").unwrap_or_default() == "true";
     let admin_user = std::env::var("ADMIN_USER").unwrap_or_default();
     let admin_password = std::env::var("ADMIN_PASSWORD").unwrap_or_default();
+
+    let password_hash = bcrypt::hash(admin_password, bcrypt::DEFAULT_COST)
+        .map_err(|_| "error creating password hash")?;
+
+    let user = User {
+        username: admin_user,
+        password_hash: Some(password_hash),
+        user_perms: vec![UserPerm {
+            perm: "admin".to_string(),
+            scope: "all".to_string(),
+        }],
+        user_type: UserType::Regular,
+        settings: UserSettings::default(),
+        timestamps: UserTimestamps::default()
+    };
+
     if enable_admin_user {
-        let _ = database.create_user_in_db(
-            ModifyElementData { 
-                element: Element::User { 
-                    password: admin_password,
-                    user: admin_user, 
-                    user_perms: vec![
-                        UserPerm { 
-                            perm: "admin".to_string(), 
-                            scope: "all".to_string()
-                        }
-                    ] 
-                }, 
-                jwt: "0".to_string(), 
-                require_auth: false
-            }
-        ).await;
-    } 
+        let _ = database
+            .create_user_in_db(user)
+            .await?;
+    }
+    Ok(())
 }
+async fn spawn_server_background_tasks(
+    arc_state: Arc<ArcSwap<AppState>>,
+) {
+
+    // TODO: consider interrupts instead of polling
+    tokio::spawn(async move {
+        // let inner_arc_state = arc_state.clone();
+        let server_check_event = arc_state.load().server_check_event.clone();
+        let mut server_check_event_rx = server_check_event.subscribe();
+        let pending_process_status_events_lock: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        loop {
+            let current_server_check_event = (*server_check_event.borrow()).clone();
+            if let ServerCheckEvent::Add(new_server) = current_server_check_event {
+                if let Ok(mut pending_process_status_events) = pending_process_status_events_lock.try_lock() {
+                    pending_process_status_events.push(new_server.clone());
+                }
+
+                let _ = server_check_event.send(ServerCheckEvent::None);
+                let inner_server_check_event = server_check_event.clone();
+                let inner_server_check_event_rx = server_check_event.subscribe().clone();
+                let inner_arc_state = arc_state.clone();
+                let state = arc_state.load();
+
+                let process_guard = state.server_processes.get(&new_server).unwrap();
+                let mut console_interface = process_guard.load().console_interface.clone();
+                drop(process_guard);
+                tokio::spawn(async move {
+                    let _ = console_interface.spawn(inner_arc_state).await;
+                });
+
+                let inner_pending_process_status_events = pending_process_status_events_lock.clone();
+                let inner_arc_state = arc_state.clone();
+                tokio::spawn(async move {
+                    'server_status_task: loop {
+                        let inner_arc_state = inner_arc_state.clone();
+                        let state = inner_arc_state.load();
+                        let process_guard = state.server_processes.get(&new_server).unwrap().clone();
+                        let status_method = &process_guard.load().status_method.clone();
+                        let mut status_method_rx = status_method.subscribe();
+                        if matches!(*status_method.borrow(), StatusMethod::Poll) {
+                            let mut interval = tokio::time::interval(Duration::from_secs(10));
+                            loop {
+                                let server_state_request = ServerStateRequest { 
+                                    timeout: true
+                                };
+                                if let Ok(status) = server_state_request.node_transport(&state).await {
+                                    if process_guard.load().status != status {
+                                        let mut updated_process = (*process_guard.load_full()).clone();
+                                        updated_process.status = status;
+                                        process_guard.store(Arc::new(updated_process));
+                                    }
+                                }
+                                if !matches!(*status_method.borrow(), StatusMethod::Poll){
+                                    break;
+                                }
+
+                                let server_check_event = inner_server_check_event_rx.borrow().clone();
+                                if let ServerCheckEvent::Remove(ref server) = server_check_event {
+                                    if new_server == *server {
+                                        break 'server_status_task;
+                                    }
+                                }
+                                if let ServerCheckEvent::Add(server) = server_check_event {
+                                    if new_server == *server {
+                                        if let Ok(mut pending_servers) = inner_pending_process_status_events.try_lock() {
+                                            if pending_servers.contains(&new_server){
+                                                pending_servers.retain(|s| *s != new_server);
+                                                let _ = inner_server_check_event.send_replace(ServerCheckEvent::None);
+                                            } else {
+                                                break 'server_status_task;
+                                            }
+                                        }
+                                    }
+                                }
+                                let process = process_guard.load();
+                                if matches!(*process.intention.borrow(), Intention::Stopping){
+                                    if matches!(process.status, ServerStatus::Down){
+                                        process.intention.send_replace(Intention::Netrual);
+                                        drop(process);
+                                        let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
+                                        break 'server_status_task;
+                                    } 
+                                }
+                                interval.tick().await;
+                            }
+                        } else if matches!(*status_method.borrow(), StatusMethod::OnUpdate){
+                            let mut server_state_request = ServerStateRequest {
+                                timeout: false
+                            };
+                            if let Ok(mut rx) = server_state_request.stream_transport(inner_arc_state.clone()).await {
+                                // let inner_process_guard = process_guard.clone();
+                                // tokio::spawn(async move {
+                                loop {
+                                    let status = rx.borrow().clone();
+                                    if status != process_guard.load().status {
+                                        let mut inner_process = (*process_guard.load_full()).clone();
+                                        inner_process.status = status;
+                                        process_guard.store(Arc::new(inner_process));
+                                    }   
+                                    let server_check_event = inner_server_check_event_rx.borrow().clone();
+                                    if let ServerCheckEvent::Remove(ref server) = server_check_event {
+                                        if new_server == *server {
+                                            break 'server_status_task;
+                                        }
+                                    }
+                                    if let ServerCheckEvent::Add(server) = server_check_event {
+                                        if new_server == *server {
+                                            let mut pending_servers = inner_pending_process_status_events.lock().await;
+                                            if pending_servers.contains(&new_server){
+                                                pending_servers.retain(|s| *s != new_server);
+                                                let _ = inner_server_check_event.send_replace(ServerCheckEvent::None);
+                                            } else {
+                                                break 'server_status_task;
+                                            }
+                                        }
+                                    }
+                                    let process = process_guard.load();
+                                    if matches!(*process.intention.borrow(), Intention::Stopping){
+                                        if matches!(process.status, ServerStatus::Down){
+                                            process.intention.send_replace(Intention::Netrual);
+                                            let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
+                                            break 'server_status_task;
+                                        } 
+                                    }
+                                    let _ = rx.changed().await;
+                                } 
+                                //});
+                            }
+                        } else {
+                            if matches!(*process_guard.load().intention.borrow(), Intention::Stopping){
+                                if matches!(process_guard.load().status, ServerStatus::Down){
+                                    process_guard.load().intention.send_replace(Intention::Netrual);
+                                    let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
+                                    break 'server_status_task;
+                                } 
+                            }
+                            if let ServerCheckEvent::Remove(server) = &*inner_server_check_event_rx.borrow() {
+                                if new_server == *server {
+                                    break;
+                                }
+                            }
+                            if let ServerCheckEvent::Clear = &*inner_server_check_event_rx.borrow() {
+                                break;
+                            }
+                        }
+                        let _ = status_method_rx.changed().await;
+                    }
+                });
+            }
+            let current_server_check_event = server_check_event.borrow().clone();
+            if let ServerCheckEvent::Remove(ref server) = current_server_check_event {
+                let state = arc_state.load();
+                match state.server_processes.remove(server) {
+                    Some((_, process)) => {
+                        process.load().console_interface.close();
+                    }
+                    None => {
+                        println!("remove: {server} not in map")
+                    },
+                }
+            }
+            if let ServerCheckEvent::Clear = current_server_check_event {
+                let state = arc_state.load();
+                let mut server_processes: Vec<_> = state.server_processes
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().clone()))
+                    .collect(); 
+                for (_, process) in &server_processes {
+                    process.load().console_interface.close();
+                };
+                server_processes.clear();
+            }
+            let _ = server_check_event_rx.changed().await;
+        }
+    });
+}
+
+async fn establish_connection(
+    arc_state: Arc<ArcSwap<AppState>>,
+    url: String,
+    end_if_timeout: bool,
+// ) -> Result<watch::Receiver<StreamResult>, Box<dyn Error + Send + Sync>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let handler = connect_to_server(arc_state.clone(), url.clone(), end_if_timeout).await?;
+
+    let server_name_request = ServernameRequest { ip: url.clone() };
+    let mut state: AppState = (*arc_state.load_full()).clone();
+    let name = server_name_request.custom_node_transport(&state, &handler).await.unwrap();
+    let node = NodeWithConn { 
+        name, 
+        ip: url,  
+        connection: Some(Arc::new(handler)),
+        ..Default::default()
+    };
+
+    // let (client_option, database) = {
+    //         let state = arc_state.load();
+    //         (state.client.clone(), state.database.clone())
+    //     };
+
+    // let node_enabled = if let OrchestratorClients::K8sLocal(client) = client_option {
+    //     // let client_clone = client.clone();
+    //     let ip_clone = url.to_string();
+    //     let request = VerifyIsK8sGameserverRequest { server: ip_clone };
+    //     match tokio::time::timeout(
+    //         std::time::Duration::from_millis(100),
+    //         request.execute_locally(client.clone()),
+    //     )
+    //     .await
+    //     {
+    //         Ok(Err(e)) => return Err("Error verifying that the node is a k8s gameserver".into()),
+    //         Ok(Ok(true)) => NodeEnabled::ImmutablyEnabled,
+    //         _ => NodeEnabled::Enabled,
+    //     }
+    // } else {
+    //     NodeEnabled::Enabled
+    // };
+    // let k8s_type = if let OrchestratorClients::K8sLocal(client) = &state.client {
+    //         let request = VerifyIsK8sGameserverRequest {
+    //             server: url.to_string(),
+    //         };
+    //         match request.execute_locally(client.clone()).await {
+    //             Ok(is_gameserver) => {
+    //                 let request = GetK8sTypeRequest {
+    //                     server: url.to_string(),
+    //                 };
+    //                 match request.execute_locally(client.clone()).await {
+    //                     Ok(k8s_type) => k8s_type,
+    //                     Err(e) => return Err("issue getting the k8s type".into()),
+    //                 }
+    //             }
+    //             Err(e) => return Err("issue verifying tje node is k8s".into())
+    //         } 
+    //     } else {
+    //         K8sType::None
+    //     };
+
+    // let node_type = if let OrchestratorClients::K8sLocal(client) = &state.client {
+    //     let request = VerifyIsK8sGameserverRequest {
+    //         server: url.to_string(),
+    //     };
+    //     match request.execute_locally(client.clone()).await {
+    //         Ok(is_gameserver) => {
+    //             if is_gameserver {
+    //                 NodeType::Inbuilt
+    //             } else {
+    //                 NodeType::Custom(None)
+    //             }
+    //         }
+    //         Err(e) => return Err("issue verifying the node is a k8s one".into())
+    //     } 
+    // } else {
+    //     NodeType::Custom(None)
+    // };
+
+    state.current_node = Some(node);
+    arc_state.store(Arc::new(state.clone()));
+
+    Ok(())
+}
+
+
 // main function handles the initial connection
 // initilizing the database struct, getting and setting the base path as well as alot of defaults in AppState
 // trying the initial tcp connection to gameserver, and considering creating it if it doesnt exist, and will continually try to make a connection with it
@@ -1375,19 +954,19 @@ async fn ensure_admin_user(database: Database){
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     println!("Starting server...");
+    // console_subscriber::init();
 
     let conn = first_connection().await?;
-    let database = database::Database::new(Some(conn));
+    let database = database::database::Database::new(Some(conn));
 
     let database_conn_result = database.ensure_database_conn().await;
 
-    ensure_admin_user(database.clone()).await;
+    let _ = ensure_admin_user(database.clone()).await;
 
     if let Err(err) = database_conn_result {
         println!("{}", err);
     }
 
-    let verbose = std::env::var("VERBOSE").is_ok();
     let base_path = std::env::var("SITE_URL")
         .map(|s| {
             let mut s = s.trim().to_string();
@@ -1403,9 +982,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         })
         .unwrap_or_default();
 
-    let config_tcp_url = get_env_var_or_arg("TCPURL", Some(StaticTcpUrl.to_string())).unwrap();
+    let config_node_url = get_env_var_or_arg("NODEURL", Some(STATIC_NODE_URL.to_string())).unwrap();
     let config_local_url =
-        get_env_var_or_arg("LOCALURL", Some(StaticLocalUrl.to_string())).unwrap();
+        get_env_var_or_arg("LOCALURL", Some(STATIC_LOCAL_URL.to_string())).unwrap();
 
     // Overrides for testing or specific cases where how it works a setup may be diffrent
     let enable_k8s_client: bool = get_env_var_or_arg("ENABLE_K8S_CLIENT", Some(true)).unwrap();
@@ -1425,51 +1004,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let initial_connection_timeout: u64 =
         get_env_var_or_arg("INITIAL_CONNECTION_TIMEOUT", Some(2)).unwrap();
 
-    // creates a websocket broadcase and tcp channels
-    let (ws_tx, _) = broadcast::channel::<String>(CHANNEL_BUFFER_SIZE);
-    let (tcp_tx, tcp_rx) = broadcast::channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
-
-    // sets the client to be none by default unless this is ran the stanard way which will be ran with the appropriate feature-flag
-    // which will set the k8s client
-    let mut client: Clients = Clients::None;
-    if enable_k8s_client && K8S_WORKS {
-        client = Clients::K8s(Client::try_default().await?);
-    }
-
-    let mut tcp_url: String = config_tcp_url.to_string();
-    if !dont_override_conn_with_k8s && let Clients::K8s(ref inner_client) = client {
-        if let Ok(url_result) = &kubernetes::get_avalible_gameserver(&inner_client).await {
-            tcp_url = url_result.clone();
-        } else {
-            println!(
-                "Could not get a successful url for a existing gameserver, will try the fallback url"
-            )
+    // Sets the client to be None, unless there is an orchestrator configured or if the relevent feature flag is enabled
+    // for the orchestrator to work inbuilt to the server
+    let mut client: OrchestratorClients = OrchestratorClients::None;
+    if enable_k8s_client {
+        if let Ok(k8s_orchestrator_url) = env::var("K8S_ORCHESTRATOR_URL") {
+            match K8sRemoteClient::connect(k8s_orchestrator_url).await {
+                Ok(k8s_client) => client = OrchestratorClients::K8sRemote(k8s_client),
+                Err(e) => {
+                    println!("{:#?}", e);
+                }
+            }
+        } else if K8S_WORKS {
+            // let k8s_orchestrator_location = get_env_var_or_arg("K8S_ORCHESTRTOR_TYPE", Some("Local".into())).unwrap();
+            // if k8s_orchestrator_location == "Local" {
+            client = OrchestratorClients::K8sLocal(K8sLocalClient {
+                k8s_client: Client::try_default().await?,
+                docker_info: String::new(),
+            });
+            // } else {
+            //     client = Clients::K8sRemote(K8sRemoteClient {
+            //     });
+            // }
         }
     }
 
-    let mut nodes: Vec<NodeAndTCP> = vec![];
+    let mut node_url: String = config_node_url.to_string();
+    if !dont_override_conn_with_k8s {
+        let request = kubernetes::GetK8sGameserversRequest {
+            // connection: inner_client.clone(),
+        };
+        if let OrchestratorClients::K8sLocal(ref inner_client) = client {
+            if let Ok(Some(url_result)) = request.execute_locally(inner_client.clone()).await {
+                node_url = url_result.clone();
+            } else {
+                println!(
+                    "Could not get a successful url for a existing gameserver, will try the fallback url"
+                )
+            }
+        }
+        if let OrchestratorClients::K8sRemote(ref inner_client) = client {
+            if let Ok(Some(url_result)) = request.execute_remote(inner_client.clone()).await {
+                node_url = url_result.clone();
+            } else {
+                println!(
+                    "Could not get a successful url for a existing gameserver, will try the fallback url"
+                )
+            }
+        }
+    }
+    let mut nodes: DashMap<String, NodeWithConn> = DashMap::new();
     if let Ok(db_nodes) = database.fetch_all_nodes().await {
         nodes = db_nodes
             .into_iter()
-            .map(|node| NodeAndTCP {
+            .map(|node| (node.nodename.clone(), NodeWithConn {
                 name: node.nodename,
                 nodetype: node.nodetype,
                 ip: node.ip,
                 ..Default::default()
-            })
+            }))
             .collect()
     }
-    let backup_node = &NodeAndTCP {
-        name: "placeholder".to_string(),
-        ip: tcp_url.clone(),
-        ..Default::default()
-    };
-    let current_node = nodes
-        .iter()
-        .find(|node| node.ip == tcp_url)
-        .unwrap_or(backup_node);
-    let (internal_tx, internal_rx) = broadcast::channel::<Vec<u8>>(100);
-    let internal_stream = Some(internal_rx.resubscribe());
+
 
     let mut rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>> = None;
     if let Ok(retrived_db) = database.get_settings().await {
@@ -1488,40 +1084,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
     }
 
-    let mut current_server = None;
-    if !(database.get_settings().await?.current_server.into_server() == Server::default()) {
-        current_server = Some(database.get_settings().await?.current_server.into_server())
-    }
+    let (fs_sender_tx, fs_sender_rx) = flume::unbounded();
+    //let (fs_receiver_tx, fs_receiver_rx) = flume::unbounded();
+
+    let filesystem =
+        FileSystemHandler::new(fs_sender_tx, fs_sender_rx, Direction::Server);
+
+    // let cached_status_type = watch::channel(String::new()).0;
+    let (server_process_event_tx, _) = watch::channel(ServerCheckEvent::None); 
 
     // use everything so far to make the app state
-    let mut state: AppState = AppState {
-        tcp_tx: tcp_tx,
-        tcp_rx: tcp_rx,
-        cancel_current_conn: CancellationToken::new(),
-        internal_rx: Some(internal_rx.resubscribe()),
-        internal_tx: Some(internal_tx),
-        ws_tx: ws_tx.clone(),
+    let state: AppState = AppState {
+        // tx: tx,
+        // rx: rx,
+        user_clients: Arc::new(DashMap::new()),
+        server_check_event: server_process_event_tx,
+        // ws_tx: ws_tx.clone(),
+        // ws_rx: ws_rx.resubscribe(),
+        // server_console: None,
+        server_processes: Arc::new(DashMap::new()),
+        // server_start_event: Arc::new(Notify::new()),
         base_path: base_path.clone(),
-        current_node: NodeAndTCP::default(),
+        current_node: None,
         database: database.clone(),
         client,
-        additonal_node_tcp: nodes,
-        tcp_conn_status: Status::Unknown,
-        cached_status_type: String::new(),
-        rcon_connection,
-        current_server,
-        lock: false
-    };
-    state.tcp_conn_status = {
-        if check_channel_health(&state.tcp_tx, state.tcp_rx.resubscribe()).await {
-            Status::Up
-        } else {
-            Status::Down
-        }
+        additonal_nodes: nodes,
+        // cached_status_type,
+        // poll_server_event: Arc::new(Notify::new()),
+        // rcon_connection,
+        // current_server,
+        lock: Arc::new(AtomicBool::new(false)),
+        filesystem,
     };
 
-    let multifaceted_state = Arc::new(RwLock::new(state));
-    let _ = load_settings(multifaceted_state.clone()).await;
+
+    let multifaceted_state: Arc<ArcSwap<AppState>> = Arc::new(ArcSwap::new(Arc::new(state)));
+    // let _ = load_settings(None, multifaceted_state.clone()).await;
 
     // CORS are currently very permissive
     let cors = CorsLayer::new()
@@ -1543,10 +1141,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_name("gameserver_session");
 
     let backend = Backend::new(database);
-    let auth_layer: AuthManagerLayer<Backend, MemoryStore> = AuthManagerLayerBuilder::new(backend, session_layer.clone()).build();
+    let auth_layer: AuthManagerLayer<Backend, MemoryStore> =
+        AuthManagerLayerBuilder::new(backend, session_layer.clone()).build();
 
     let (fallback_router, maybe_oidc_layer) =
-        routes_static(multifaceted_state.clone(), auth_layer.clone()).await;
+        routes_static(multifaceted_state.clone()).await;
+
+    let upload_router = Router::new()
+        .route("/api/upload", post(upload))
+        .layer(DefaultBodyLimit::max(500 * 1024 * 1024));
 
     // the main route, this serves all the api stuff that wont be behind a login, but I handle the main routes in routes_static for better control
     // over the authentication flow, if the api could be publically accessible in the future, you would need a diffrent way to authenticate with a api
@@ -1556,12 +1159,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/servers", get(get_servers))
         .route("/api/users", get(users))
         .route("/api/ws", get(ws_handler))
-        .route("/api/upload", post(upload))
         .route("/api/download/{*wildcard}", get(stream_file_download))
         .route("/api/fileoperations", post(file_operations))
         .route("/api/statistics", get(statistics))
         .route("/api/getsettings", get(get_settings))
-        .route("/api/awaitserverstatus", get(ongoing_server_status))
+        .route("/api/awaitstatus/{*wildcard}", get(ongoing_server_status))
         .route("/api/intergrations", get(get_integrations))
         .route("/api/getcurrentnode", get(fetch_current_node))
         .route("/api/ping", post(ping))
@@ -1576,6 +1178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/getstatus", post(get_status))
         .route("/api/getfiles", post(get_files))
         .route("/api/getfilescontent", post(get_files_content))
+        .route("/api/patchfilecontent", post(patch_files_content))
         .route("/api/buttonreset", post(button_reset))
         .route("/api/editbuttons", post(edit_buttons))
         .route("/api/addnode", post(add_node))
@@ -1591,9 +1194,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/signin", post(sign_in))
         .route("/api/signout", delete(sign_out))
         .route("/api/user/me", get(user_me))
+        .route("/api/user/me/full", get(user_me_full))
+        .route("/api/user/me/console", get(user_me_console))
         .route("/api/createuser", post(create_user))
         .route("/api/deleteuser", post(delete_user))
         .route("/api/setlock", post(set_lock))
+        .merge(upload_router) 
         .merge(fallback_router)
         .with_state(multifaceted_state.clone());
 
@@ -1652,15 +1258,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         routed.layer(session_layer)
     };
 
+    spawn_server_background_tasks(multifaceted_state.clone()).await;
+
     // if there is supposed to be a initial connection and if there is a client (as it wont be able to create the deployment without it, and it would be pointless to create a docker container
     // without the abbility to deploy it)
     let inner_state = Arc::clone(&multifaceted_state);
     if enable_initial_connection {
         println!("Trying initial connection...");
         let state_clone = inner_state.clone();
-        let ws_tx_clone = ws_tx.clone();
-        let tcp_tx_clone = inner_state.write().await.tcp_tx.clone();
-        let tcp_url_clone = tcp_url.to_string();
+        let node_url_clone = node_url.to_string();
 
         // TODO: Since I never create a handler with initial connections, should i take it out of the thread?, or rather,
         // leave it to set a TcpStream for the appstate for when it sorts itself out
@@ -1670,31 +1276,91 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 initial_connection_timeout,
                 false,
                 &state_clone,
-                tcp_url_clone,
-                &ws_tx_clone,
-                tcp_tx_clone,
+                node_url_clone,
             )
             .await;
             if initial_connection_result.is_err() {
                 println!("All initial connections failed");
             }
             if initial_connection_result.is_err() || force_rebuild {
-                if let Clients::K8s(client) = &inner_state.write().await.client {
+                if let OrchestratorClients::K8sLocal(client) = &inner_state.load().client {
                     eprintln!(
                         "Initial connection failed or force rebuild enabled, will possibly enable auto-build (configurable)"
                     );
                     let mut unbuilt_img_was_the_issue = false;
                     if build_docker_image {
                         unbuilt_img_was_the_issue = true;
-                        if let Err(e) = docker::build_docker_image().await {
+                        let request = BuildImageRequest {};
+                        if let Err(e) = request.execute_locally(client.clone()).await {
                             eprintln!("Failed to build docker image: {:#?}", e);
                         }
                     }
                     if build_deployment {
                         unbuilt_img_was_the_issue = true;
-                        if let Err(e) = kubernetes::create_k8s_deployment(&client).await {
+                        let deployment = if std::env::var("TESTING").is_ok() {
+                            println!("Using dev deployment");
+                            "deployment-dev.yaml"
+                        } else {
+                            "deployment.yaml"
+                        };
+
+                        let request = BuildDeploymentRequest {
+                            // connection: client.clone(),
+                            deployment: deployment.to_string(),
+                        };
+                        if let Err(e) = request.execute_locally(client.clone()).await {
                             eprintln!("Failed to create k8s deployment: {:#?}", e);
+                        };
+                        // if let Err(e) = kubernetes::create_k8s_deployment(&client).await {
+                        //     eprintln!("Failed to create k8s deployment: {:#?}", e);
+                        // }
+                    }
+                    if !unbuilt_img_was_the_issue {
+                        // if let Some(initial_connection_result_string) = initial_connection_result.err().unwrap().to_string() {
+                        if let Some(initial_connection_result_string) = initial_connection_result
+                            .as_ref()
+                            .err()
+                            .unwrap()
+                            .downcast_ref::<String>()
+                        {
+                            if !initial_connection_result_string.is_empty() {
+                                println!("{:#?}", initial_connection_result_string);
+                            }
+                        } else {
+                            println!("{:#?}", initial_connection_result.as_ref().err().unwrap());
                         }
+                    }
+                }
+                if let OrchestratorClients::K8sRemote(client) = &inner_state.load().client {
+                    eprintln!(
+                        "Initial connection failed or force rebuild enabled, will possibly enable auto-build (configurable)"
+                    );
+                    let mut unbuilt_img_was_the_issue = false;
+                    // TODO: consider how i can handle an orchestrator building the images when
+                    // it does not have access to the gameserver files
+                    // if build_docker_image {
+                    //     unbuilt_img_was_the_issue = true;
+                    //     let request = BuildImageRequest { };
+                    //     if let Err(e) = request.execute_remote(client.clone()).await {
+                    //         eprintln!("Failed to build docker image: {:#?}", e);
+                    //     }
+                    // }
+                    if build_deployment {
+                        unbuilt_img_was_the_issue = true;
+                        let deployment = if std::env::var("TESTING").is_ok() {
+                            println!("Using dev deployment");
+                            "deployment-dev.yaml"
+                        } else {
+                            "deployment.yaml"
+                        };
+
+                        let request = BuildDeploymentRequest {
+                            // connection: client.clone(),
+                            deployment: deployment.to_string(),
+                        };
+                        if let Err(e) = request.execute_remote(client.clone()).await {
+                            eprintln!("Failed to create k8s deployment: {:#?}", e);
+                        };
                     }
                     if !unbuilt_img_was_the_issue {
                         // if let Some(initial_connection_result_string) = initial_connection_result.err().unwrap().to_string() {
@@ -1731,24 +1397,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             // internal for things like terminating a connection to a node locally, or forwarding said message to node
             if initial_connection_result.is_ok() {
                 println!("Creating a new connection");
-                let (new_tcp_tx, new_tcp_rx) = broadcast::channel::<Vec<u8>>(100);
-                let (internal_tx, internal_rx) = broadcast::channel::<Vec<u8>>(100);
-
-                {
-                    let mut state = inner_state.write().await;
-                    state.tcp_tx = new_tcp_tx.clone();
-                    state.tcp_rx = new_tcp_rx.resubscribe();
-                    state.internal_tx = Some(internal_tx);
-                    state.internal_rx = Some(internal_rx.resubscribe());
-                }
-
-                let bridge_tx = inner_state.read().await.ws_tx.clone();
 
                 let connect_to_server_result =
-                    connect_to_server(inner_state, tcp_url, bridge_tx, true, false).await;
-                if let Err(err) = connect_to_server_result {
-                    println!("{:#?}", err);
+                    establish_connection(inner_state, node_url, true).await;
+                
+                if let Err(_) = connect_to_server_result {
+                    eprintln!("got an error connecting to server");
                 }
+                
             }
         });
         // This will make sure that the results of the initial connections attempt to build a docker image, or create a k8s deployment succeeded
@@ -1766,100 +1422,90 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 pub async fn set_lock(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessage>,
 ) -> impl IntoResponse {
-    let mut state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec![]).await;
     if !authorized {
-        return StatusCode::UNAUTHORIZED
+        return StatusCode::UNAUTHORIZED;
     }
 
-    if let Ok(lock) =  request.message.parse::<bool>() {
-        state.lock = lock;
+    if let Ok(lock) = request.message.parse::<bool>() {
+        state.lock.store(lock, Ordering::SeqCst);
         StatusCode::CREATED
     } else {
         StatusCode::UNPROCESSABLE_ENTITY
     }
 }
 
-pub async fn start_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
-    auth_session: AuthSession,
-    headers: HeaderMap
-) -> impl IntoResponse {
-    println!("Called start server");
-    let state = arc_state.write().await;
-
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response()
-    }
-
-    let msg = serde_json::to_vec(&MessagePayload {
-        r#type: "command".to_string(),
-        message: "start_server".to_string(),
-        authcode: "".to_string(),
-    });
-    if let Err(e) = msg {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let _ = state.tcp_tx.send(msg.unwrap());
-    StatusCode::CREATED.into_response()
-}
-
 pub async fn stop_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let inner_arc_state = arc_state.clone();
+    let state = inner_arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response()
+        return StatusCode::UNAUTHORIZED.into_response();
     }
+    if let Ok(Some(current_observing_process)) = get_current_observing_process(session, &state).await {
+        let current_process_guard;
+        if let Some(process) = state.server_processes.get(&current_observing_process){
+            current_process_guard = process;
+        } else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
 
-    let msg = serde_json::to_vec(&MessagePayload {
-        r#type: "command".to_string(),
-        message: "stop_server".to_string(),
-        authcode: "".to_string(),
-    })
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    if let Err(e) = msg {
-        return e;
-    };
-    let _ = state.tcp_tx.send(msg.unwrap());
-    StatusCode::CREATED.into_response()
+        current_process_guard.load().intention.send_replace(Intention::Stopping);
+        drop(current_process_guard);
+        
+        let stop_server_request = StopServerRequest {};
+        let _ = stop_server_request.node_transport(&state).await;
+        
+        // let _ = state.server_check_event.send(ServerCheckEvent::Add(server.servername));
+
+        StatusCode::CREATED.into_response()
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    }
 }
 
 pub async fn rcon_command(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessage>,
 ) -> impl IntoResponse {
-
-    let state = arc_state.read().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response()
+        return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    drop(state);
 
-    if let Err(e) = ensure_rcon(Arc::clone(&arc_state)).await {
+    if let Err(e) = ensure_rcon(session.clone(), &state).await {
         eprintln!("Failed to ensure RCON: {}", e);
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
-    let state = arc_state.read().await;
+    let current_process_lock;
+    if let Ok(process) = get_current_process(session, &state).await {
+        current_process_lock = process;
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let current_process = current_process_lock.load();
 
-    if let Some(arc_conn) = &state.rcon_connection {
+    if let Some(arc_conn) = &current_process.rcon_connection {
         let mut conn = arc_conn.lock().await;
 
         match conn.cmd(&request.message).await {
@@ -1878,10 +1524,16 @@ pub async fn rcon_command(
     }
 }
 
-pub async fn ensure_rcon(arc_state: Arc<RwLock<AppState>>) -> Result<(), String> {
-    let mut state = arc_state.write().await;
-    
-    if state.rcon_connection.is_none() {
+pub async fn ensure_rcon(session: tower_sessions::Session, state: &AppState) -> Result<(), String> {
+    let current_process_lock;
+    if let Ok(process) = get_current_process(session, &state).await {
+        current_process_lock = process;
+    } else {
+        return Err("Could not get the current process, either the user did not have an id, they didnt have an observed process, or the observing process does not exist".into());
+    }
+    let mut current_process = (*current_process_lock.load_full()).clone();
+
+    if current_process.rcon_connection.is_none() {
         if let Ok(retrived_db) = state.database.get_settings().await {
             if retrived_db.enabled_rcon {
                 match Connection::builder()
@@ -1890,7 +1542,8 @@ pub async fn ensure_rcon(arc_state: Arc<RwLock<AppState>>) -> Result<(), String>
                     .await
                 {
                     Ok(conn) => {
-                        state.rcon_connection = Some(Arc::new(Mutex::new(conn)));
+                        current_process.rcon_connection = Some(Arc::new(Mutex::new(conn)));
+                        current_process_lock.store(Arc::new(current_process));
                         return Ok(());
                     }
                     Err(e) => {
@@ -1907,140 +1560,331 @@ pub async fn ensure_rcon(arc_state: Arc<RwLock<AppState>>) -> Result<(), String>
 }
 
 async fn file_operations(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<SrcAndDest>
+    Json(request): Json<SrcAndDest>,
 ) -> StatusCode {
-    let state = arc_state.write().await;
-
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    if !authorized {
-        return StatusCode::UNAUTHORIZED
-    }
-
-
-    let request_bytes = serde_json::to_vec(&request).unwrap_or_default();
-
-    if let Some(tx) = &state.internal_tx {
-        let _ = tx.send(request_bytes);
-    }
-
-    StatusCode::CREATED
-}
-
-async fn upload(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
-    auth_session: AuthSession,
-    headers: HeaderMap,
-    multipart: Multipart,
-) -> StatusCode {
-    let state = arc_state.read().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return StatusCode::UNAUTHORIZED;
     }
 
+    let request_bytes = serde_json::to_vec(&request).unwrap_or_default();
 
-    let tcp_tx = state.tcp_tx.clone();
+    // if let Some(tx) = &state.internal_tx {
+    //     let _ = tx.send(request_bytes);
+    // }
 
-    match send_multipart_over_broadcast(multipart, tcp_tx).await {
-        Ok(_) => StatusCode::OK,
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    }
+    StatusCode::CREATED
 }
-//SrcAndDest
+
+#[axum::debug_handler]
+async fn upload(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    auth_session: AuthSession,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> StatusCode {
+    let state = arc_state.load();
+    let authorized = authorize(
+        &state,
+        auth_session,
+        headers.clone(),
+        vec!["manager".to_string()],
+    )
+    .await;
+    if !authorized {
+        return StatusCode::UNAUTHORIZED;
+    }
+    drop(state);
+
+    let mut state: AppState = (*arc_state.load_full()).clone();
+    state.filesystem.create_state(0, "/".to_string()).await;
+    state.filesystem.set_sandboxed_location("server/".to_string());
+    arc_state.store(Arc::new(state));
+
+    let state = arc_state.load();
+
+    let total_bytes = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1024 * 1024); 
+
+    const TARGET_CHUNKS: usize = 100;
+    let chunk_size = (total_bytes / TARGET_CHUNKS)
+        .max(1024)
+        .min(4 * 1024 * 1024); 
+
+    let delay_ms = ((chunk_size / 1024) as u64) 
+        .max(5)   
+        .min(200); 
+    let send_delay = Duration::from_millis(delay_ms);
+
+    let (tx, rx): (flume::Sender<Vec<u8>>, flume::Receiver<Vec<u8>>) = flume::unbounded();
+    let (chunked_tx, chunked_rx): (flume::Sender<Vec<u8>>, flume::Receiver<Vec<u8>>) =
+        flume::unbounded();
+    let mut inner_filesystem = state.filesystem.clone();
+
+    tokio::spawn(async move {
+        let mut buffer: Vec<u8> = Vec::with_capacity(chunk_size * 2);
+
+        while let Ok(bytes) = rx.recv_async().await {
+            buffer.extend_from_slice(&bytes);
+
+            while buffer.len() >= chunk_size {
+                let to_send: Vec<u8> = buffer.drain(..chunk_size).collect();
+
+                if send_delay > Duration::ZERO {
+                    tokio::time::sleep(send_delay).await;
+                }
+
+                if chunked_tx.send_async(to_send).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        if !buffer.is_empty() {
+            let _ = chunked_tx.send_async(buffer).await;
+        }
+    });
+
+    let arc_location = Arc::new(Mutex::new(String::new()));
+    let inner_location = Arc::clone(&arc_location);
+    // let inner_filesystem =
+    tokio::spawn(async move {
+        // let mut state = arc_state.write().await;
+        // state.filesystem.create_state(0, "/".to_string()).await;
+        // let mut filesystem = state.filesystem.clone();
+        // drop(state);
+        inner_filesystem.add_flume_file(0, None, inner_location.lock().await.to_string(), Some(chunked_rx.clone())).await;
+        let _ = inner_filesystem.execute_operation(0).await;
+    });
+
+    let filesystem = state.filesystem.clone();
+
+    'multipart: while let Ok(field) = multipart.next_field().await {
+        let Some(mut field) = field else { break };
+        if let Some(name) = field.file_name(){
+            let file_path = name.to_string();
+            if *arc_location.lock().await != file_path {
+                *arc_location.lock().await = file_path.clone();
+                let inner_arc_state = Arc::clone(&arc_state);
+                let inner_filesystem = filesystem.clone();
+                tokio::spawn(async move {
+                    let request_result = inner_filesystem.try_create_request_in_directory(file_path, None, None)
+                        .await
+                        .map(|v| FileUploadRequest::new(v));
+                    if let Ok(mut request) = request_result {
+                        let task = request.stream_transport(inner_arc_state).await.unwrap();
+                        tokio::spawn(async move {
+                            inner_filesystem.check_for_eof(task).await;
+                        });
+                    }
+                });
+            }
+        }
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    if tx.send_async(chunk.to_vec()).await.is_err() {
+                        eprintln!("chunked_tx receiver dropped");
+                        break 'multipart;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    eprintln!("multipart chunk error: {:?}", e);
+                    break 'multipart;
+                }
+            }
+        }
+    }
+
+    StatusCode::OK
+}
+
+pub async fn stream_file_download(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    auth_session: AuthSession,
+    mut headers: HeaderMap,
+    axum::extract::Path(file_path): axum::extract::Path<String>,
+) -> Result<Response<Body>, StatusCode> {
+    let state = arc_state.load();
+
+    let authorized = authorize(
+        &state,
+        auth_session,
+        headers.clone(),
+        vec!["manager".to_string()],
+    )
+    .await;
+    if !authorized {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let mut state: AppState = (*arc_state.load_full()).clone();
+    state.filesystem.create_state(0, "/".to_string()).await;
+    state.filesystem.set_sandboxed_location("server/".to_string());
+    arc_state.store(Arc::new(state));
+    let state = arc_state.load();
+
+    let mut fs = state.filesystem.clone();
+    let file = fs.try_create_request_in_directory(file_path.clone(), None, None).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let inner_arc_state = Arc::clone(&arc_state);
+    let task_end = Arc::new(CancellationToken::new());
+    // let file = RemoteFile {
+    //     location: file_path,
+    //     stream: Some(fs_rx),
+    // };
+    let mut request = FileDownloadRequest::new(file, task_end.clone());
+
+    let raw_stream = request.stream_transport(inner_arc_state).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    let stream = FileSystemHandler::create_basic_file_stream(raw_stream, Direction::Server,  task_end)
+        .await
+        .into_stream()
+        .map(|chunk: Vec<u8>| {
+            Ok::<_, std::io::Error>(Bytes::from(chunk))
+        });
+
+    let filesystem = state.filesystem.clone();
+    let inner_file_path = file_path.clone();
+    tokio::spawn(async move {
+        let _ = filesystem.download(inner_file_path).await;
+        println!("done with download");
+    });
+
+    headers.insert(
+        header::CONTENT_TYPE, 
+        "application/octet-stream".parse().unwrap(),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{}\"", file_path)
+            .parse()
+            .unwrap(),
+    );
+
+    // if let Some(size) = file_size {
+    //     headers.insert(header::CONTENT_LENGTH, size.to_string().parse().unwrap());
+    // } else {
+    //     headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+    // }
+
+    let body = Body::from_stream(stream);
+    let mut response = Response::new(body);
+    *response.headers_mut() = headers;
+
+    Ok(response)
+}
+
+// SrcAndDest
 async fn migrate(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<SrcAndDest>,
 ) -> impl IntoResponse {
-    let state = arc_state.read().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return "unauthorized";
+        return StatusCode::UNAUTHORIZED.into_response();
+        //return "unauthorized";
     }
 
+    let migrate_request = MigrateRequest { common: request };
+    let _ = migrate_request.node_transport(&state).await;
 
-    match serde_json::to_vec(&request) {
-        Ok(bytes) => {
-            if let Err(err) = state.tcp_tx.send(bytes) {
-                eprintln!("Failed to send request over broadcast: {}", err);
-            }
-        }
-        Err(err) => eprintln!("Failed to serialize request: {}", err),
-    }
-    //}
-
-    "ok"
+    StatusCode::OK.into_response()
 }
+
+// TODO: see if this is really a nessesary route
 async fn refresh_status(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
-    auth_session: AuthSession,
-    headers: HeaderMap
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    // auth_session: AuthSession,
+    // headers: HeaderMap,
 ) {
-    let mut state = arc_state.write().await;
-    // let mut authorized = false;
-    // if let Some(user) = auth_session.user {
-    //     if user.user_perms.iter().any(|user_perm| user_perm.perm == "admin"){
-    //         authorized = true;
+    // Status::Up
+    // let mut state = arc_state.write().await;
+    // // let mut authorized = false;
+    // // if let Some(user) = auth_session.user {
+    // //     if user.user_perms.iter().any(|user_perm| user_perm.perm == "admin"){
+    // //         authorized = true;
+    // //     }
+    // // }
+    // // if let Some(token) = get_auth_bearer(headers) {
+    // //     if resolve_token_perms(state.clone(), token).iter().any(|user_perm| user_perm.perm == "admin"){
+    // //         authorized = true;
+    // //     }
+    // // }
+    // // if !authorized {
+    // state.conn_status = {
+    //     if check_channel_health(&mut state).await {
+    //         Status::Up
+    //     } else {
+    //         Status::Down
     //     }
-    // }
-    // if let Some(token) = get_auth_bearer(headers) {
-    //     if resolve_token_perms(state.clone(), token).iter().any(|user_perm| user_perm.perm == "admin"){
-    //         authorized = true;
-    //     }
-    // }
-    // if !authorized {
-    state.tcp_conn_status = {
-        if check_channel_health(&state.tcp_tx, state.tcp_rx.resubscribe()).await {
-            Status::Up
-        } else {
-            Status::Down
-        }
-    };
+    // };
     //}
 }
 
 async fn fetch_current_node(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> Result<Json<Node>, StatusCode> {
-    let mut state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let option_node = state
-        .database
-        .retrieve_nodes(state.current_node.name.clone())
-        .await;
-    if let Some(node) = option_node {
-        Ok(Json(node))
-    } else {
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
-    }
+    let Some(ref current_node) = state.current_node else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    Ok(Json(Node {
+        nodename: current_node.name.clone(),
+        ip: current_node.ip.clone(),
+        node_enabled: NodeEnabled::Unknown,
+        nodetype: current_node.nodetype.clone(),
+        k8s_type: current_node.k8s_type.clone(),
+        timestamps: NodeTimestamps::default()
+    }))
+
+    // let option_node = state
+    //     .database
+    //     .retrieve_nodes(state.current_node.name.clone())
+    //     .await;
+    // if let Some(node) = option_node {
+    //     Ok(Json(node))
+    // } else {
+    //     Err(StatusCode::INTERNAL_SERVER_ERROR)
+    // }
 }
 
 // TODO: maybe split this function and route into several routes with statuses for diffrent states/nodes/settings?
 async fn get_status(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessage>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
-
 
     let mut returning_req = IncomingMessage {
         message: String::new(),
@@ -2065,16 +1909,15 @@ async fn get_status(
     }
 }
 async fn get_settings(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let state = arc_state.read().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
-
 
     match state.database.get_settings().await {
         Ok(settings) => Ok(Json(settings).into_response()),
@@ -2082,15 +1925,15 @@ async fn get_settings(
     }
 }
 async fn get_buttons(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let state = arc_state.read().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let mut button_list = vec![];
@@ -2106,16 +1949,16 @@ async fn get_buttons(
 }
 
 async fn edit_buttons(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let result = state
@@ -2126,18 +1969,17 @@ async fn edit_buttons(
     result
 }
 async fn button_reset(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessage>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return StatusCode::UNAUTHORIZED
+        return StatusCode::UNAUTHORIZED;
     }
-
 
     if request.message == "toggle" {
         let result = state.database.toggle_default_buttons().await;
@@ -2158,129 +2000,466 @@ async fn button_reset(
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct ConsoleData {
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct ConsoleData {
     authcode: String,
     data: String,
-    r#type: String,
+    server: String,
+    channel: String,
+    message: String,
 }
 
-async fn handle_socket(socket: WebSocket, arc_state: Arc<RwLock<AppState>>) {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LogLine {
+    pub data: String,
+}
+
+async fn ensure_current_user(session: tower_sessions::Session, state: &AppState) -> Result<Arc<RwLock<UserClient>>, String>{
+    let user_id;
+    if let Some(id) = session.id(){
+        user_id = id.0;
+    } else {
+        return Err("no user id found".into())
+    }
+    if let Ok(Some(_)) = session.get::<String>("user-loaded").await {
+        let current_user = state
+            .user_clients
+            .get(&user_id)
+            .unwrap().clone();
+        Ok(current_user)
+    } else {
+        // let current_user = state
+        //     .user_clients
+        //     .ensure_user(user_id)
+        //     .await;
+
+        if let Some(user) = state.user_clients.get(&user_id){
+           return Ok(user.clone())
+        } 
+        let (connection_status_tx, _) = watch::channel(ConnectionStatus::None);
+        let user: UserClient = UserClient {
+            current_observing_process: None,
+            // cached_status_type: watch::channel(String::new()),
+            open_websockets: Arc::new(AtomicUsize::new(0)),
+            server_change_event: Arc::new(Notify::new()),
+            connection_status: connection_status_tx,
+        };
+        // let user_clients = self.inner.clone();
+        state.user_clients.insert(user_id, Arc::new(RwLock::new(user)));
+        let _ = session.insert("user-loaded", String::new()).await;
+        Ok(state.user_clients.get(&user_id).unwrap().clone())
+    }
+}
+async fn get_current_observing_process(session: tower_sessions::Session, state: &AppState) -> Result<Option<String>, String>{
+    let current_user;
+
+    if let Ok(user) = ensure_current_user(session.clone(), state).await {
+        current_user = user;
+    } else {
+        return Err("no user id was found".into());
+    }
+    if let Ok(user_guard) = current_user
+        .try_read()
+        {
+        let current_observing_process_option = &user_guard.current_observing_process;
+        if let Some(current_observing_process) = current_observing_process_option {
+            let _ = session.insert("current-process", current_observing_process).await;
+        }
+        Ok(current_observing_process_option.clone())
+    } else {
+        let current_observing_process_option = session.get("current-process").await.map_err(|e| e.to_string())?;
+        Ok(current_observing_process_option)
+    }
+
+
+}
+
+async fn get_current_process(session: tower_sessions::Session, state: &AppState) -> Result<Arc<ArcSwap<ServerProcesses>>, String>{
+    let current_observing_process;
+    if let Ok(Some(process)) = get_current_observing_process(session.clone(), state).await {
+        current_observing_process = process
+    } else {
+        return Err("Could not get the user id or the current observing process does not exist".into())
+    }
+    
+    let current_process_guard;
+    if let Some(process) = state.server_processes.get(&current_observing_process){
+        // if matches!(process.load().intention.borrow().clone(), Intention::Stopping){
+        //     println!("got a process which is stopping");
+        //     return Err("Stopping".into())
+        // } 
+        current_process_guard = process;
+    } else {
+        return Err("Could not find the current observed process in processes".into())
+    }
+    Ok(current_process_guard.clone())
+}
+fn user_process_increment(process: &Arc<ArcSwap<ServerProcesses>>){
+   let observing_users = &process.load().observing_users;
+   observing_users.fetch_add(1, Ordering::SeqCst);
+//    if observing_users.load(Ordering::SeqCst) == 1 {
+//     if !matches!(process.load().intention, Intention::Stopping){
+//         process.load().status_method.send_replace(StatusMethod::Poll);
+//     }
+//    }
+}
+fn user_process_decrement(user: &UserClient, process: &Arc<ArcSwap<ServerProcesses>>){
+    let observing_users = &process.load().observing_users;
+    if user.open_websockets.load(Ordering::SeqCst) > 0 {
+        observing_users.fetch_sub(1, Ordering::SeqCst);
+        if observing_users.load(Ordering::SeqCst) == 0 && matches!(*process.load().intention.borrow(), Intention::Netrual) {
+            process.load().status_method.send_replace(StatusMethod::None);
+        }
+    }
+}
+async fn set_process_for_user(session: tower_sessions::Session, servername: String, state: &AppState) -> Result<(), String> {
+    let current_user_lock;
+    if let Ok(user) =  ensure_current_user(session.clone(), &state).await {
+        current_user_lock = user;
+    } else {
+        println!("user did not have an id to work with");
+        return Err("User did not have a valid id".into());
+    }
+    let mut current_user = current_user_lock.write().await;    
+    let _ = current_user.connection_status.send(ConnectionStatus::None);
+    let _ = current_user.server_change_event.notify_waiters();
+    current_user.current_observing_process = Some(servername.clone());
+
+    
+    if let Some(old_process) = current_user.current_observing_process.clone() {
+        if let Some(server_process) = state.server_processes.get(&old_process) {
+            user_process_decrement(&current_user, &server_process);
+
+        }
+    }
+    drop(current_user);
+    
+    if let Some(server_process) = state.server_processes.get(&servername) {
+        user_process_increment(&server_process);
+        // current_user.server_connection = server_process.write().await.console_in.clone();
+        // let observing_users = &server_process.load().observing_users;
+        // observing_users.fetch_add(1, Ordering::SeqCst);
+        // if observing_users.load(Ordering::SeqCst) == 1 {
+        //     server_process.
+        // }
+    } else {
+        return Err("The current observing process does not exist".into());
+    }
+
+    Ok(())
+}
+
+async fn ensure_server_process_from_servername(state: &AppState, servername: String) -> Arc<ArcSwap<ServerProcesses>> {
+    if let Some(server_process) = state.server_processes.get(&servername){
+        server_process.clone()
+    } else {
+        // let (user_polling_tx, _) = watch::channel(UserPollingEvent::None);
+        let (logging_status_tx, _) = watch::channel(LoggingStatus::None);
+        let (server_intention_tx, _) = watch::channel(Intention::Netrual);
+        let status_method = watch::channel(StatusMethod::Poll).0;
+        let server_process = Arc::new(ArcSwap::new(Arc::new(ServerProcesses {
+            name: servername.clone(),
+            logging_status: logging_status_tx,
+            logger: None,
+            observing_users: Arc::new(AtomicUsize::new(0)),
+            change_console_event: Arc::new(Notify::new()),
+            console_interface: ConsoleInterface::default(),
+            poll_server_event: Arc::new(Notify::new()),
+            rcon_connection: None,
+            status_method,
+            status: ServerStatus::Unknown,
+            intention: server_intention_tx
+            // user_polling_event: user_polling_tx,
+        })));
+        state.server_processes.insert(servername.clone(), server_process.clone());
+        let _ = state.server_check_event.send(ServerCheckEvent::Add(servername));
+        server_process
+    }
+}
+
+async fn handle_socket(socket: WebSocket, session: tower_sessions::Session, arc_state: Arc<ArcSwap<AppState>>) {
     // Acquire lock just to get needed data
-    let conn_id = {
-        CONNECTION_COUNTER.fetch_add(1, Ordering::SeqCst)
-    };
+    let conn_id = { CONNECTION_COUNTER.fetch_add(1, Ordering::SeqCst) };
 
     println!("[Conn {}] NEW WEBSOCKET CONNECTION", conn_id);
 
-    let (sender, mut receiver) = socket.split();
-    let sender = Arc::new(Mutex::new(sender));
+    let (mut sender, mut receiver) = socket.split();
 
-    // Subscribe to broadcast channel (no locking needed here)
-    let broadcast_rx = {
-        let state = arc_state.read().await;
-        state.ws_tx.subscribe()
-    };
+    let global_ws_task = Arc::new(CancellationToken::new());
+    let mut tasks = tokio::task::JoinSet::new();
+    
+    let state = arc_state.load();
+    let current_user;
+    if let Ok(user) = ensure_current_user(session, &state).await {
+        current_user = user;
+    } else {
+        return;
+    }
+    let inner_current_user = current_user.clone();
+    
+    let lock = state.lock.clone();
 
-    let broadcast_sender = sender.clone();
+    let (server_out_tx, mut server_out_rx) = mpsc::channel::<ConsoleData>(32);
 
+    drop(state);
+    let start_reader_task = watch::channel(true);
+
+    let console_change_event_lock = Arc::new(RwLock::new(None));
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+    
     let cloned_arc_state = arc_state.clone();
+    let server_change_event = inner_current_user
+        .clone()
+        .read()
+        .await
+        .server_change_event
+        .clone();
 
-    // Spawn task forwarding broadcast messages to this client
-    tokio::spawn(async move {
-        let mut broadcast_rx = broadcast_rx;
-        while let Ok(mut msg) = broadcast_rx.recv().await {
-            let locked = {
-                let state = cloned_arc_state.read().await;
-                state.lock 
-            };
-            if !locked {
-                // Trying to parse msg as JSON Value
-                if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                    if let Some(data_val) = v.get_mut("data") {
-                        if data_val.is_array() {
-                            let arr = data_val.as_array().unwrap();
-                            if arr.iter().all(|item| item.is_u64()) {
-                                let bytes: Vec<u8> = arr
-                                    .iter()
-                                    .map(|item| item.as_u64().unwrap() as u8)
-                                    .collect();
+    let inner_server_change_event = server_change_event.clone();
 
-                                if let Ok(decoded_str) = std::str::from_utf8(&bytes) {
-                                    if let Ok(decoded_json) =
-                                        serde_json::from_str::<serde_json::Value>(decoded_str)
-                                    {
-                                        *data_val = decoded_json;
+    let mut inner_start_reader_task = start_reader_task.clone();
 
-                                        if let Ok(new_msg) = serde_json::to_string(&v) {
-                                            println!(
-                                                "[Conn {}] Forwarding raw message: {:#?}",
-                                                conn_id, new_msg
-                                            );
-                                            msg = new_msg;
-                                        }
-                                    }
+    tasks.spawn(async move {
+        'ws_receiver: loop {
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
+
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event: &Arc<Notify> = console_change_event_guard.as_ref().unwrap();
+
+            loop {
+                tokio::select! {
+                    _ = console_change_event.notified() => {
+                        break;
+                    }
+                    _ = inner_server_change_event.notified() => {
+                        break;
+                    },
+                    res = server_out_rx.recv() => {
+                        match res {
+                            Some(msg) => {
+                                if let Err(e) = sender.send(Message::Text(serde_json::to_string(&msg).unwrap().into())).await {
+                                    println!("Error with sending to websocket: {:#?}", e);
+                                    break 'ws_receiver;
                                 }
-                            }
+                            },
+                            None => break
                         }
                     }
                 }
             }
+        }
+    });
 
-            let mut sender = broadcast_sender.lock().await;
-            if sender.send(Message::Text(msg.into())).await.is_err() {
-                break;
+    let inner_start_reader_task = start_reader_task.clone();
+
+    let console_in = Arc::new(RwLock::new(None));
+    let inner_console_in = console_in.clone();
+
+    let console_out = Arc::new(RwLock::new(None));
+    let inner_console_out = console_out.clone();
+
+    let current_server_name_lock = Arc::new(RwLock::new(None));
+    let inner_server_name = current_server_name_lock.clone();
+
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+    let inner_server_change_event = server_change_event.clone();
+
+    tasks.spawn(async move {
+        loop {
+            let current_observing_process;
+            let current_observing_process_option = &inner_current_user
+                .read()
+                .await
+                .current_observing_process
+                .clone();
+            if let Some(process) = current_observing_process_option {
+                current_observing_process = process
+            } else {
+                let _ = inner_server_change_event
+                    .notified()
+                    .await;
+                continue;
+            }
+
+            let state = cloned_arc_state.load();
+
+            if let Some(process) = state.server_processes.clone().get(current_observing_process){
+                let inner_process = process.clone();
+                let mut inner_start_reader_task = inner_start_reader_task.clone();
+                let inner_console_in = inner_console_in.clone();
+                let inner_console_out = inner_console_out.clone();
+                let inner_server_name = current_server_name_lock.clone();
+                
+                let change_console_event = process.load().change_console_event.clone();
+
+                *inner_console_change_event_lock.write().await = Some(change_console_event.clone());
+                drop(process);
+
+                let mut inner_process_guard = (*inner_process.load_full()).clone();
+                *inner_server_name.write().await = Some(inner_process_guard.name.clone());
+                if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
+                    *inner_console_out.write().await = Some(console_out);
+                    *inner_console_in.write().await = Some(console_in.clone());
+                    inner_start_reader_task.0.send_replace(true);
+                    inner_start_reader_task.1.mark_changed();
+                    inner_process.store(Arc::new(inner_process_guard));
+                } else {
+                    inner_process_guard.console_interface.activate().await;
+                    inner_process.store(Arc::new(inner_process_guard));
+
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    
+                    let mut inner_process_guard = (*inner_process.load_full()).clone();
+                    
+                    if let (Some(console_out), Some(console_in)) = (inner_process_guard.console_interface.stdout().await, inner_process_guard.console_interface.stdin().await){
+                        *inner_console_out.write().await = Some(console_out);
+                        *inner_console_in.write().await = Some(console_in.clone());
+                        inner_start_reader_task.0.send_replace(true);
+                        inner_start_reader_task.1.mark_changed();
+                        inner_process.store(Arc::new(inner_process_guard));
+                    }
+                }
+                drop(state);
+                
+                let inner_process_guard = inner_process.load();
+                tokio::select! {
+                    _ = change_console_event.notified() => {},
+                    _ = inner_server_change_event.notified() => {},
+                    _ = inner_process_guard.console_interface.closed() => {
+                    }
+                }
+                inner_start_reader_task.0.send_replace(false);
+            } else {
+                drop(state);
+                let _ = inner_server_change_event.notified().await;
+            }
+        }
+
+    });
+
+    let mut inner_start_reader_task = start_reader_task.clone();
+    let inner_server_out_tx = server_out_tx.clone();
+    let inner_server_change_event = server_change_event.clone();
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+
+    tasks.spawn(async move {
+        loop {
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
+
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event = console_change_event_guard.as_ref().unwrap();
+
+            let mut console_out_binding = console_out.write().await;
+            let console_out = console_out_binding.as_mut().unwrap();
+
+            loop {
+                tokio::select! {
+                    _ = console_change_event.notified() => {
+                        break;
+                    }
+                    _ = inner_server_change_event.notified() => {
+                        break;
+                    },
+                    res = console_out.recv() => {
+                        if let Some(data) = res {
+                            let _ = inner_server_out_tx.send(data).await;
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
         }
     });
 
+    let inner_server_change_event = server_change_event.clone();
+    let inner_console_change_event_lock = console_change_event_lock.clone();
+
     // Main receive loop
-    while let Some(Ok(message)) = receiver.next().await {
-        let locked = {
-            let state = arc_state.read().await;
-            state.lock 
-        };
-        if !locked {
-            if let Message::Text(text) = message {
-                println!("[Conn {}] Got from client: {}", conn_id, text);
-                let payload = serde_json::from_str::<MessagePayload>(&text).unwrap_or(MessagePayload {
-                    r#type: "console".into(),
-                    message: text.to_string(),
-                    authcode: "0".into(),
-                });
+    tasks.spawn(async move {
+        'ws_receiver: loop {
+            let mut inner_start_reader_task = start_reader_task.clone();
+            let inner_console_in = console_in.clone();
+            
+            let _ = inner_start_reader_task.1.changed().await;
+            if !*inner_start_reader_task.1.borrow() {
+                continue;
+            }
+            
+            let servername = inner_server_name.read().await.clone().unwrap();
 
-                if let Ok(mut bytes) = serde_json::to_vec(&payload) {
-                    bytes.push(b'\n');
+            let console_change_event_guard = inner_console_change_event_lock.read().await;
+            let console_change_event = console_change_event_guard.as_ref().unwrap();
 
-                    // Acquire lock briefly only to send TCP message
-                    let tcp_tx = {
-                        let state = arc_state.read().await;
-                        state.tcp_tx.clone()
-                    };
-
-                    let lock = tcp_tx;
-                    let _ = lock.send(bytes);
+            if let Some(sender) = &*inner_console_in.read().await {
+                loop {
+                    tokio::select! {
+                        _ = console_change_event.notified() => {
+                            break;
+                        }
+                        _ = inner_server_change_event.notified() => {
+                            break;
+                        },
+                        res = receiver.next() => {
+                            if let Some(Ok(message)) = res {
+                                if lock.load(Ordering::SeqCst) == false {
+                                    if let Message::Text(utf8_bytes) = message {  
+                                        let msg = ConsoleData {
+                                            authcode: "0".to_string(),
+                                            data: utf8_bytes.as_str().to_string(),
+                                            server: servername.clone(),
+                                            channel: "stdin".to_string(),
+                                            message: "console".to_string(),
+                                        };
+                                        let _ = sender.send(msg);
+                                    }
+                                }
+                            } else {
+                                println!("[Conn {}] DISCONNECTED", conn_id);
+                                break 'ws_receiver;
+                                // break 'reader_task
+                            }
+                        }
+                    }
                 }
+            } else {
+                println!("no console in");
             }
         }
-    }
-
-    println!("[Conn {}] DISCONNECTED", conn_id);
+    });
+    tasks.join_next().await;
+    global_ws_task.cancel();
 }
 
 async fn authorize(
     state: &AppState,
     auth_session: AuthSession,
     headers: HeaderMap,
-    perms: Vec<String>
+    perms: Vec<String>,
 ) -> bool {
     if let Some(user) = auth_session.user {
-        if user.user_perms.iter().any(|user_perm| user_perm.perm == "admin" || perms.iter().any(|authorized_perm| *authorized_perm == user_perm.perm)){
+        if user.user_perms.iter().any(|user_perm| {
+            user_perm.perm == "admin"
+                || perms
+                    .iter()
+                    .any(|authorized_perm| *authorized_perm == user_perm.perm)
+        }) {
             return true;
         }
     }
     if let Some(token) = get_auth_bearer(headers) {
-        if resolve_token_perms(state.clone(), token).iter().any(|user_perm| user_perm.perm == "admin" || perms.iter().any(|authorized_perm| *authorized_perm == user_perm.perm)){
+        if resolve_token_perms(state, token).iter().any(|user_perm| {
+            user_perm.perm == "admin"
+                || perms
+                    .iter()
+                    .any(|authorized_perm| *authorized_perm == user_perm.perm)
+        }) {
             return true;
         }
     }
@@ -2289,19 +2468,18 @@ async fn authorize(
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-
-    let state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    
+
     if !authorized {
-        return StatusCode::UNAUTHORIZED.into_response()
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     drop(state);
-
 
     ws.max_frame_size(1024 * 1024)
         .max_message_size(1024 * 1024)
@@ -2310,7 +2488,7 @@ async fn ws_handler(
         })
         .on_upgrade(move |socket| {
             println!("WEBSOCKET UPGRADE SUCCESSFUL");
-            handle_socket(socket, arc_state)
+            handle_socket(socket, session, arc_state)
         })
 }
 
@@ -2323,10 +2501,9 @@ async fn ws_handler(
 // also I pass auth layer because sometimes it says that there is no auth layer present instead of serving the webpage
 // the fix mainly worked in the router in main, I am just covering future cases
 async fn routes_static(
-    state: Arc<RwLock<AppState>>,
-    _auth_layer: AuthManagerLayer<Backend, MemoryStore>,
+    state: Arc<ArcSwap<AppState>>,
 ) -> (
-    Router<Arc<RwLock<AppState>>>,
+    Router<Arc<ArcSwap<AppState>>>,
     Option<OidcAuthLayer<OidcAdditionalClaims>>,
 ) {
     let base_path = std::env::var("SITE_URL")
@@ -2372,16 +2549,16 @@ async fn routes_static(
     // OIDC layers and routes will not be constructed if there is an issue with creating the layer
     // and routes, and will just merge and empty router
     let mut maybe_oidc_layer: Option<OidcAuthLayer<OidcAdditionalClaims>> = None;
-    let mut oidc_routes: Router<Arc<RwLock<AppState>>> = Router::new();
+    let mut oidc_routes: Router<Arc<ArcSwap<AppState>>> = Router::new();
 
     if let Ok((raw_oidc_layer, _)) = get_oidc_layer().await {
         // adds the callback and the oidc route to actually start the login initiation (includes fallback for /oidc/ if the user adds a path, maybe not nessesary?)
-        let callback_router: Router<Arc<RwLock<AppState>>> = Router::new().route(
+        let callback_router: Router<Arc<ArcSwap<AppState>>> = Router::new().route(
             "/oidc/callback",
             any(handle_oidc_redirect::<OidcAdditionalClaims>),
         );
 
-        let login_router: Router<Arc<RwLock<AppState>>> = Router::new()
+        let login_router: Router<Arc<ArcSwap<AppState>>> = Router::new()
             .route("/oidc", any(oidc_login_initiate))
             .route("/oidc/", any(oidc_login_initiate))
             .layer(
@@ -2409,11 +2586,11 @@ async fn routes_static(
         .route("/{*wildcard}", get(handle_static_request))
         .layer(login_required_middleware);
 
-    let router = Router::new()
+    let router: Router<Arc<ArcSwap<AppState>>> = Router::new()
         .merge(public)
         .merge(oidc_routes)
         .merge(protected)
-        .with_state(state.clone());
+        .with_state(state);
 
     (router, maybe_oidc_layer)
 }
@@ -2428,10 +2605,10 @@ async fn get_oidc_layer() -> Result<
     ),
     Box<dyn Error + Send + Sync>,
 > {
-    // get_env_var_or_arg("TCPURL", Some(StaticTcpUrl.to_string())).unwrap();
+    // get_env_var_or_arg("NODEURL", Some(StaticNODEURL.to_string())).unwrap();
 
     // TODO: maybe make a function which trims the last / in a url
-    let local_url = get_env_var_or_arg("LOCALURL", Some(StaticLocalUrl.to_string())).unwrap();
+    let local_url = get_env_var_or_arg("LOCALURL", Some(STATIC_LOCAL_URL.to_string())).unwrap();
     let oidc_callback = if local_url.starts_with("http") {
         format!("{}/oidc/callback", local_url)
     } else {
@@ -2464,17 +2641,17 @@ async fn get_oidc_layer() -> Result<
 async fn oidc_login_initiate(
     mut auth_session: AuthSession,
     claims: Option<OidcClaims<OidcAdditionalClaims>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
 ) -> impl IntoResponse {
     if auth_session.user.is_some() {
         return Redirect::to("/").into_response();
     }
     if let Some(claims) = claims {
+        let state = arc_state.load();
+
         let mut decoded_user = String::new();
         let mut user_perms = Vec::new();
-
-        if let Some(user_perms_claim) = &claims.additional_claims().user_perms {
-            user_perms = user_perms_claim.to_vec();
-        }
+        let mut settings = UserSettings::default();
 
         if let Some(claim_name) = claims.name() {
             if let Some(local_claim_name) = claim_name.get(None) {
@@ -2482,18 +2659,42 @@ async fn oidc_login_initiate(
             } else {
                 //return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
+        } else if let Some(claim_name) = claims.email() {
+            decoded_user = claim_name.to_string();
         } else {
-            //return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            if let Some(claim_name) = claims.email() {
-                decoded_user = claim_name.to_string();
-            }
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+
+        let Ok(user_option) = state.database.get_user_from_database("").await else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        };
+        
+        if let Some(user_perms_claim) = &claims.additional_claims().user_perms {
+            user_perms = user_perms_claim.to_vec();
+        } else if let Some(ref user) = user_option {
+            user_perms = user.user_perms.clone();
+        }
+        if let Some(user_settings_claim) = &claims.additional_claims().user_settings {
+            settings = user_settings_claim.clone();
+        } else if let Some(user) = user_option {
+            settings = user.settings;
         }
 
         let user = User {
             username: decoded_user,
             password_hash: None,
-            user_perms,
+            user_perms, 
+            user_type: UserType::Odic, 
+            settings,
+            timestamps: UserTimestamps::default()
         };
+
+        if claims.additional_claims().persist {
+            if let Err(_) = state.database.create_user_in_db(user.clone()).await {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+
         match auth_session.login(&user).await {
             Ok(_) => eprintln!("login succeeded"),
             Err(e) => {
@@ -2508,40 +2709,52 @@ async fn oidc_login_initiate(
     }
 }
 
-async fn load_settings(
-    arc_state: Arc<RwLock<AppState>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut state = arc_state.write().await;
-    
-    let settings = match state.database.get_settings().await {
-        Ok(s) => s,
-        Err(_) => {
-            return Err(Box::<dyn Error + Send + Sync>::from(
-                "Failed to load settings from database",
-            ));
-        }
-    };
-    state.cached_status_type = settings.status_type;
+// async fn load_settings(
+//     session_option: Option<tower_sessions::Session>,
+//     arc_state: Arc<ArcSwap<AppState>>,
+// ) -> Result<(), Box<dyn Error + Send + Sync>> {
+//     let state = arc_state.load();
 
-    Ok(())
-}
+//     let settings = match state.database.get_settings().await {
+//         Ok(s) => s,
+//         Err(_) => {
+//             return Err(Box::<dyn Error + Send + Sync>::from(
+//                 "Failed to load settings from database",
+//             ));
+//         }
+//     };
+
+//     if let Some(session) = session_option {
+//         let current_user_lock;
+//         if let Ok(user) = ensure_current_user(session, &state).await {
+//             current_user_lock = user;
+//         } else {
+//             return Ok(())
+//         }
+//         // let current_user = current_user_lock.read().await;
+//         // let _ = current_user.cached_status_type.0.send(settings.status_type);
+//     }
+    
+//     Ok(())
+// }
 
 // Because with user perms I am thinking of restricting what settings that can be changed based on user perms
 // Instead of submitting a entire new settings feild, you send a list of values you want to change
 // it will go through and see if the user can edit those settings
 async fn set_settings(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessageWithValue>,
 ) -> impl IntoResponse {
     let inner_value = request.message;
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec![]).await;
 
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let settings = match state.database.get_settings().await {
@@ -2572,7 +2785,7 @@ async fn set_settings(
         _ => {}
     };
     drop(state);
-    let _ = load_settings(arc_state.clone()).await;
+    // let _ = load_settings(Some(session), arc_state.clone()).await;
     if has_created {
         let _ = notify_node_of_settings(arc_state, Some(settings)).await;
         Ok(StatusCode::CREATED.into_response())
@@ -2580,32 +2793,28 @@ async fn set_settings(
         Err(StatusCode::INTERNAL_SERVER_ERROR)
     }
 }
-async fn notify_node_of_settings(arc_state: Arc<RwLock<AppState>>, old_settings_option: Option<Settings>) -> Result<(),  Box<dyn Error + Send + Sync>>{
-    let state = arc_state.write().await;
+async fn notify_node_of_settings(
+    arc_state: Arc<ArcSwap<AppState>>,
+    old_settings_option: Option<Settings>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let state = arc_state.load();
     let database = &state.database;
     let settings = database.get_settings().await?;
-    if let Some(internal_tx) = &state.internal_tx {
-        if let Some(old_settings) = old_settings_option {
-            if !(old_settings.filter == settings.filter){
-                let filter_request = MessagePayloadWithMetadata {
-                    r#type: "command".to_string(),
-                    message: "set_filter".to_string(),
-                    metadata: MetadataTypes::Filter(settings.filter),
-                    authcode: "0".to_string(),
-                };
-                let _ = internal_tx.send(serde_json::to_vec(&filter_request).unwrap());
-            }
-            Ok(())
-        } else {
-            Ok(())
+    if let Some(old_settings) = old_settings_option {
+        if !(old_settings.filter == settings.filter) {
+            let filter_request = FilterRequest {
+                filter: settings.filter,
+            };
+            let _ = filter_request.node_transport(&state).await;
         }
+        Ok(())
     } else {
-        Err("No internal tx".into())
+        Ok(())
     }
 }
 
 async fn statistics(
-    State(_): State<Arc<RwLock<AppState>>>,
+    State(_): State<Arc<ArcSwap<AppState>>>,
 ) -> Sse<impl Stream<Item = Result<Event, Box<dyn Error + Send + Sync>>>> {
     let interval = interval(Duration::from_secs(3));
 
@@ -2649,108 +2858,83 @@ async fn statistics(
     Sse::new(updates).keep_alive(axum::response::sse::KeepAlive::default())
 }
 
-async fn check_channel_health(
-    tx: &broadcast::Sender<Vec<u8>>,
-    mut rx: broadcast::Receiver<Vec<u8>>,
-) -> bool {
-    match tx.send("ping".into()) {
-        Ok(_) => true,
-        Err(_) => return false,
-    };
-
-    match rx.recv().await {
-        Ok(_msg) => true,
-        Err(broadcast::error::RecvError::Closed) => false,
-        Err(broadcast::error::RecvError::Lagged(_)) => true,
-    }
-}
-
 async fn ongoing_server_status(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    session: tower_sessions::Session,
+    axum::extract::Path(status_type): axum::extract::Path<String>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let interval = interval(Duration::from_secs(3));
-    let state_clone = arc_state.clone();
-
-    // let mut authorized = false;
-    // if let Some(user) = auth_session.user {
-    //     if user.user_perms.iter().any(|user_perm| user_perm.perm == "admin"){
-    //         authorized = true;
-    //     }
-    // }
-    // if let Some(token) = get_auth_bearer(headers) {
-    //     if !resolve_token_perms(state_clone.clone(), token).iter().any(|user_perm| user_perm.perm == "admin"){
-    //         authorized = true;
-    //     }
-    // }
-    // if !authorized {
-    //     return Err(StatusCode::UNAUTHORIZED)
-    // }
 
     let updates = stream::unfold(
-        (interval, state_clone),
-        move |(mut interval, arc_state)| async move {
-            interval.tick().await;
-            let status = {
-                let state = arc_state.read().await;
+        (interval, arc_state),
+        move |(mut interval, arc_state)| {
+        let inner_session = session.clone();
+        let inner_status_type = status_type.clone();
 
-                if state.cached_status_type.is_empty()
-                    || state.cached_status_type == "server-keyword"
-                {
-                    state.current_node.status.clone()
-                } else if state.cached_status_type == "server-process" {
-                    let msg = serde_json::to_vec(&MessagePayload {
-                        r#type: "command".to_string(),
-                        message: "server_state".to_string(),
-                        authcode: "0".to_string(),
-                    }).unwrap();
-                    let _ = state.tcp_tx.send(msg);
-                    state.current_node.status.clone()
-                } else if state.cached_status_type == "node" {
-                    state.tcp_conn_status.clone()
-                } else if state.cached_status_type == "manual-click" {
-                    Status::Unknown
+        async move {
+            interval.tick().await;
+            let status = 'status: {
+                if inner_status_type.is_empty() || inner_status_type == "server-keyword" {
+                    let state = arc_state.load();
+                    // state.current_node.enabled.clone()
+                    ServerStatus::Unknown
+                } else if inner_status_type == "server-process" {
+                    let state = arc_state.load();
+                    let Ok(process) = get_current_process(inner_session.clone(), &state).await else {
+                        if let Ok(Some(_)) = get_current_observing_process(inner_session, &state).await {
+                             break 'status ServerStatus::Down;
+                        } 
+                        break 'status ServerStatus::Unknown;
+                    };
+                    process.load().poll_server_event.notify_waiters();
+                    process.load().status.clone()
+                } else if inner_status_type == "node" {
+                    let state = arc_state.load();
+                    // state.conn_status.clone()
+                    ServerStatus::Unknown
+                } else if inner_status_type == "manual-click" {
+                    ServerStatus::Unknown
                 } else {
-                    Status::Unknown
+                    ServerStatus::Unknown
                 }
             };
 
             let status_str = match status {
-                Status::Up => "up",
-                Status::Healthy => "healthy",
-                Status::Down => "down",
-                Status::Unhealthy => "unhealthy",
-                Status::Unknown => "unknown",
+                ServerStatus::Up => "up",
+                ServerStatus::Healthy => "healthy",
+                ServerStatus::Down => "down",
+                ServerStatus::Unhealthy => "unhealthy",
+                ServerStatus::Unknown => "unknown",
                 _ => &String::new(),
             };
 
             Some((Ok(Event::default().data(status_str)), (interval, arc_state)))
+        }
         },
     );
 
-    Sse::new(updates).keep_alive(axum::response::sse::KeepAlive::default())
+    Ok(Sse::new(updates).keep_alive(axum::response::sse::KeepAlive::default()))
 }
 
 // TODO: clean up sometime, delete_node should only expect one node type, just verify nothing is using it weirdly
 async fn delete_node(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-
-    let state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
-    drop(state);
 
     let node_request_name_option = 'node: {
         if let Element::Node(node) = request.element {
             break 'node Some(node.nodename);
-        } 
+        }
         if let Ok(value) = serde_json::to_value(request.element) {
-            if let Some(Value::String(nodename)) = value.get("nodename"){
+            if let Some(Value::String(nodename)) = value.get("nodename") {
                 break 'node Some(nodename.to_string());
             } else {
                 break 'node None;
@@ -2760,23 +2944,15 @@ async fn delete_node(
         }
     };
     if let Some(node_request_name) = node_request_name_option {
-        let state = arc_state.write().await;
-        let node_option = state
-            .database
-            .retrieve_nodes(node_request_name)
-            .await;
+        let node_option = state.database.retrieve_nodes(node_request_name).await;
         if let Some(node) = node_option {
-            if matches!(node.k8s_type, K8sType::None) || matches!(node.k8s_type, K8sType::Unknown){
-                let delete_node_result = state
-                    .database
-                    .remove_node_in_db_directly(node)
-                    .await;
+            if matches!(node.k8s_type, K8sType::None) || matches!(node.k8s_type, K8sType::Unknown) {
+                let delete_node_result = state.database.remove_node_in_db(node.nodename).await;
                 if let Ok(operation_status) = delete_node_result {
                     return Ok(operation_status.into_response());
                 } else {
                     return Err(StatusCode::INTERNAL_SERVER_ERROR);
                 }
-                
             } else {
                 return Err(StatusCode::SERVICE_UNAVAILABLE);
             }
@@ -2788,82 +2964,151 @@ async fn delete_node(
     }
 }
 async fn add_node(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<ModifyElementData>,
+    Json(request): Json<FrontendNodeCreateRequest>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
-    let mut authorized = false;
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
+
+    let node_create_request = ModifyElementData {
+        element: Element::Node(
+            Node {
+                nodename: request.nodename,
+                ip: request.ip,
+                ..Default::default()
+            }
+        ),
+        jwt: '0'.into(),
+        require_auth: false,
+    };
 
     let result = state
         .database
-        .create_nodes_in_db(request)
+        .create_nodes_in_db(node_create_request)
         .await
-        .map_err(|e| StatusCode::INTERNAL_SERVER_ERROR);
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     result
 }
 async fn delete_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<IncomingMessageWithMetadata>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let mut state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    if let MetadataTypes::DeleteServer { delete_server_name, delete_server_files: _ } = request.metadata.clone() {
-        let res = state.database.remove_server_in_db(
-            ModifyElementData { element: Element::Server(Server { servername: delete_server_name, ..Default::default() }), jwt: "".to_string(), require_auth: false }
-        ).await;
+    if let MetadataTypes::DeleteServer {
+        delete_server_name,
+        delete_server_files: _,
+    } = request.metadata.clone()
+    {
+        let res = state
+            .database
+            .remove_server_in_db(delete_server_name)
+            .await;
         if res.is_err() {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
 
-    let msg = MessagePayloadWithMetadata {
-        r#type: "command".to_string(),
-        message: "delete_server".to_string(),
-        authcode: "0".to_string(),
+    let delete_server_request = DeleteServerRequest {
         metadata: request.metadata,
     };
+    let _ = delete_server_request.node_transport(&mut state).await;
 
-    let mut bytes = match serde_json::to_vec(&msg) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Serialization error: {}", e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    };
-    bytes.push(b'\n');
-
-    if let Err(e) = state.tcp_tx.send(bytes) {
-        eprintln!("Failed to send 'delete server' to TCP: {}", e);
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
     Ok(StatusCode::CREATED.into_response())
 }
+
+pub async fn start_server(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
+    auth_session: AuthSession,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let state = arc_state.load();
+
+    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let current_process_lock = match get_current_process(session.clone(), &state).await {
+        Ok(process) => {
+            process
+        }
+        Err(_) => {
+            let Ok(Some(servername)) = get_current_observing_process(session.clone(), &state).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            };
+
+            let process = ensure_server_process_from_servername(&state, servername.clone()).await;
+            if set_process_for_user(session.clone(), servername, &state).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            };
+            process
+        }
+    };
+
+    let mut current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
+
+    if current_process.console_interface.is_blocked(){
+        println!("console interface is blocked, remaking");
+        current_process.console_interface.close();
+        current_process.console_interface = ConsoleInterface::default();
+        current_process_lock.store(current_process.clone().into());
+        current_process.change_console_event.notify_waiters();
+        // let _ = state.server_check_event.send(ServerCheckEvent::Remove(current_process.name.clone()));
+    }
+
+    let mut start_server_request = StartServerRequest {
+        interface: current_process.console_interface
+    };
+
+    let _ = current_process.intention.send_replace(Intention::Starting);
+    
+    let Ok(_) = start_server_request
+        .stream_transport(arc_state.clone())
+        .await
+        else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        };
+    
+    let _ = state.server_check_event.send(ServerCheckEvent::Add(current_process.name));
+
+    let arc_current_user; 
+    if let Ok(user) = ensure_current_user(session.clone(), &state).await {
+        arc_current_user = user;
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let connection_status = arc_current_user.write().await.connection_status.clone();
+    let _ = connection_status.send(ConnectionStatus::Connected);
+
+    StatusCode::CREATED.into_response()
+}
+
 async fn add_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let mut state = arc_state.write().await;
-    println!("Got create server request");
+    let mut state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let server = match &request.element {
@@ -2873,13 +3118,13 @@ async fn add_server(
 
     if let Ok(settings) = state.database.get_settings().await {
         if settings.disable_custom_servers && server.provider == "custom" {
-            return Err(StatusCode::UNAUTHORIZED)
+            return Err(StatusCode::UNAUTHORIZED);
         }
     } else {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR)
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    state.current_server = Some(server.clone());
+    
 
     let exists = match state
         .database
@@ -2902,7 +3147,11 @@ async fn add_server(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let settings = state.database.get_settings().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let settings = state
+        .database
+        .get_settings()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let sandbox = {
         if settings.force_sandbox == true {
             true
@@ -2910,51 +3159,67 @@ async fn add_server(
             server.sandbox.clone()
         }
     };
+    let server_process_lock = ensure_server_process_from_servername(&state, server.servername.clone())
+        .await;
+    let server_process = (*server_process_lock.load_full()).clone();
 
-    for message in ["create_server", "set_server", "server_data"] {
-        let msg = MessagePayloadWithMetadata {
-            r#type: "command".to_string(),
-            message: message.to_string(),
-            metadata: MetadataTypes::Server {
-                servername: server.servername.clone(),
-                provider: server.provider.clone(),
-                providertype: server.providertype.clone(),
-                location: server.location.clone(),
-                sandbox,
-                server_metadata: server.server_metadata.clone()
-            },
-            authcode: "0".to_string(),
-        };
+    let _ = set_process_for_user(session, server.servername.clone(), &state).await;
 
-        let mut bytes = match serde_json::to_vec(&msg) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Serialization error: {}", e);
-                return Err(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-        };
-        bytes.push(b'\n');
+    let mut create_server_request = CreateServerRequest {
+        metadata: MetadataTypes::Server {
+            servername: server.servername.clone(),
+            provider: server.provider.clone(),
+            providertype: server.providertype.clone(),
+            location: server.location.clone(),
+            sandbox,
+            server_metadata: server.server_metadata.clone(),
+        },
+        interface: server_process.console_interface.clone()
+    };
+    server_process_lock.store(Arc::new(server_process));
+    if let Ok(interface) = create_server_request
+        .stream_transport(arc_state.clone())
+        .await
+    {
+        
+    };
+    let set_server_request = SetServerRequest {
+        metadata: MetadataTypes::Server {
+            servername: server.servername.clone(),
+            provider: server.provider.clone(),
+            providertype: server.providertype.clone(),
+            location: server.location.clone(),
+            sandbox,
+            server_metadata: server.server_metadata.clone(),
+        },
+    };
+    let _ = set_server_request.node_transport(&state).await;
 
-        println!("Sending create server message");
-        if let Err(e) = state.tcp_tx.send(bytes) {
-            eprintln!("Failed to send {} to TCP: {}", message, e);
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-    }
+    let server_data_request = ServerDataRequest {
+        metadata: MetadataTypes::Server {
+            servername: server.servername.clone(),
+            provider: server.provider.clone(),
+            providertype: server.providertype.clone(),
+            location: server.location.clone(),
+            sandbox,
+            server_metadata: server.server_metadata.clone(),
+        },
+    };
+    let _ = server_data_request.node_transport(&state).await;
 
     Ok(StatusCode::OK)
 }
 
 async fn get_integrations(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let result = state
@@ -2977,51 +3242,45 @@ async fn get_integrations(
 }
 
 // Pings the current or specified node
-// the status code itself does not determine if a ping was successful rather if the ping 
+// the status code itself does not determine if a ping was successful rather if the ping
 // went through
 async fn ping(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<MessagePayload>
+    Json(request): Json<MessagePayload>,
 ) -> StatusCode {
-    let state = arc_state.write().await;
+    let mut state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return StatusCode::UNAUTHORIZED;
     }
 
     if request.message.is_empty() {
-        let ping = SimpleMessage {
-            message: "ping".to_string()
-        };
-        if let Some(internal_tx) = &state.internal_tx {
-            let res = internal_tx.send(serde_json::to_vec(&ping).unwrap());
-            if res.is_ok() {
-                return StatusCode::OK
-            } else {
-                return StatusCode::INTERNAL_SERVER_ERROR
-            }
+        let ping = Ping {};
+        let res = ping.node_transport(&mut state).await;
+        if res.is_ok() {
+            return StatusCode::OK;
         } else {
-            return StatusCode::INTERNAL_SERVER_ERROR
+            return StatusCode::INTERNAL_SERVER_ERROR;
         }
     } else {
-        return StatusCode::NOT_IMPLEMENTED
+        return StatusCode::NOT_IMPLEMENTED;
     }
 }
 
 //modify_intergration
 async fn modify_intergration(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let mut state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     if let Element::Intergration(ref intergration_element) = request.element {
@@ -3053,31 +3312,10 @@ async fn modify_intergration(
                             intergration_element.settings.get(enabled_key)
                         {
                             if *new_enabled_key == true {
-                                match serde_json::to_vec(&unwrapped_hook.1) {
-                                    Ok(mut bytes) => {
-                                        // Add newline delimiter for TCP stream parsing
-                                        bytes.push(b'\n');
-
-                                        // Send to internal_tx for local processing
-                                        // This goes to internal_stream in handle_stream
-                                        if let Some(ref internal_tx) = state.internal_tx {
-                                            if let Err(err) = internal_tx.send(bytes.clone()) {
-                                                eprintln!(
-                                                    "Failed to send to internal stream: {}",
-                                                    err
-                                                );
-                                            }
-                                        }
-
-                                        // Tells the remote server to enable RCON
-                                        if let Some(internal_tx) = &state.internal_tx {
-                                            if let Err(err) = internal_tx.send(bytes) {
-                                                eprintln!("Failed to send to TCP stream: {}", err);
-                                            }
-                                        }
-                                    }
-                                    Err(err) => eprintln!("Failed to serialize request: {}", err),
-                                }
+                                let integration_key_request = IntegrationKeyRequest {
+                                    key: unwrapped_hook.1.clone(),
+                                };
+                                let _ = integration_key_request.node_transport(&mut state).await;
                             }
                         }
                     }
@@ -3089,18 +3327,17 @@ async fn modify_intergration(
     }
 
     match state.database.edit_intergrations_in_db(request).await {
-        Ok(status_code) => {
-            Ok((
+        Ok(status_code) => Ok((
             status_code,
             Json(serde_json::json!({
                 "success": true,
                 "message": "Integration modified successfully"
             })),
         )
-            .into_response())},
+            .into_response()),
         Err(e) => {
             let status_code = if let Some(db_err) = e.downcast_ref::<DatabaseError>() {
-                db_err.0
+                resolve_database_error_into_statuscode(db_err.clone())
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
@@ -3124,21 +3361,25 @@ async fn modify_intergration(
 }
 
 async fn delete_intergration(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
+
+    let Element::Intergration(integration) = request.element else {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    };
 
     let result = state
         .database
-        .remove_intergrations_in_db(request)
+        .remove_intergrations_in_db(integration.r#type)
         .await
         .map_err(|e| {
             println!("{:#?}", e);
@@ -3147,33 +3388,30 @@ async fn delete_intergration(
     result
 }
 async fn create_intergration(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
-    println!("got request");
     match state.database.create_intergrations_in_db(request).await {
-        Ok(status_code) => {
-            Ok((
+        Ok(status_code) => Ok((
             status_code,
             Json(serde_json::json!({
                 "success": true,
                 "message": "Integration created successfully"
             })),
         )
-            .into_response())
-        },
+            .into_response()),
         Err(e) => {
             let status_code = if let Some(db_err) = e.downcast_ref::<DatabaseError>() {
-                db_err.0
+                resolve_database_error_into_statuscode(db_err.clone())
             } else {
                 StatusCode::INTERNAL_SERVER_ERROR
             };
@@ -3198,41 +3436,104 @@ async fn create_intergration(
 
 // delegate user creation to the DB and return with relevent status code
 async fn create_user(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<ModifyElementData>,
+    Json(request): Json<FrontendUserCreateRequest>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec![]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
+
+    if request.password.is_empty() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    if let Ok(user_option) = state.database.get_user_from_database(&request.user).await {
+        if user_option.is_some() {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR); 
+        }
+    } else {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR); 
+    }
+
+    let password_hash = bcrypt::hash(request.password.clone(), bcrypt::DEFAULT_COST)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let user = User {
+        username: request.user,
+        password_hash: Some(password_hash),
+        user_perms: request.user_perms,
+        user_type: UserType::Regular,
+        settings: UserSettings::default(),
+        timestamps: UserTimestamps::default()
+    };
 
     let result = state
         .database
-        .create_user_in_db(request)
+        .create_user_in_db(user)
         .await
-        .map_err(|e| StatusCode::INTERNAL_SERVER_ERROR);
-    result
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(result?)
 }
+
 // edits the user data in the db
 async fn edit_user(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec![]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED.into_response())
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     }
+
+    let Element::User { password, user, user_perms, settings } = request.element else {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.into_response()); 
+    };
+
+    let old_user: User = match state
+        .database
+        .get_user_from_database(&user)
+        .await {
+            Ok(Some(user)) => user,
+            Ok(_) => return Err(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        };
+
+    let settings_last_modified = {
+        if old_user.settings != settings {
+            Some(chrono::offset::Utc::now())
+        } else {
+            old_user.timestamps.settings_last_modified
+        }
+    };
+
+    let password_hash = {
+        if password.is_empty(){
+            old_user.password_hash
+        } else {
+            Some(bcrypt::hash(password, bcrypt::DEFAULT_COST)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?)
+        }
+    };
+
+    let new_user = User {
+        username: user,
+        password_hash,
+        user_perms,
+        user_type: UserType::Unknown,
+        timestamps: UserTimestamps { settings_last_modified },
+        settings,
+    };
 
     let result = state
         .database
-        .edit_user_in_db(request)
+        .edit_user_in_db(new_user)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     Ok(result)
@@ -3240,93 +3541,98 @@ async fn edit_user(
 
 // This sets the current server
 async fn set_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
-) -> Result<StatusCode, StatusCode> {
-    let mut state = arc_state.write().await;
+) -> StatusCode {
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return StatusCode::UNAUTHORIZED;
     }
 
     if let Element::String(servername) = request.element {
-        // its unusual for two ?? but it works
-        let retrieved_server = state
+        let Ok(retrieved_server_option) = state
             .database
             .get_from_servers_database(&servername)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-            .transpose()
-            .ok_or(StatusCode::NOT_FOUND)??;
+            .await else {
+                return StatusCode::INTERNAL_SERVER_ERROR
+            };
+        let Some(retrieved_server) = retrieved_server_option else {
+            return StatusCode::NOT_FOUND
+        };
 
-        state.current_server = Some(
-            Server {
-                servername: retrieved_server.servername.clone(),
-                provider: retrieved_server.provider.clone(),
-                providertype: retrieved_server.providertype.clone(),
-                location: retrieved_server.location.clone(),
-                node: Node {
-                    nodename: state.current_node.name.clone(),
-                    ip: state.current_node.ip.clone(),
-                    nodestatus: NodeStatus::Unknown,
-                    nodetype: state.current_node.nodetype.clone(),
-                    k8s_type: state.current_node.k8s_type.clone(),
-                }
-                .into(),
-                // TODO: Have it so if the user has a specific perm, they can create unsandboxed servers
-                sandbox: retrieved_server.sandbox.clone(),
-                //sandbox: true
-                server_metadata: ServerMetadata::default()
-            }
-            .into(),
-        );
-
-        let msg = MessagePayloadWithMetadata {
-            r#type: "command".to_string(),
-            message: "set_server".to_string(),
+        let _ = ensure_server_process_from_servername(&state, retrieved_server.servername.clone()).await;
+        if set_process_for_user(session.clone(), retrieved_server.servername.clone(), &state).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR
+        };
+        
+        let mut state = arc_state.load();
+        let set_server_request = SetServerRequest {
             metadata: MetadataTypes::Server {
-                servername: retrieved_server.servername,
+                servername: retrieved_server.servername.clone(),
                 provider: retrieved_server.provider,
                 providertype: retrieved_server.providertype,
                 location: retrieved_server.location,
                 sandbox: retrieved_server.sandbox,
-                server_metadata: retrieved_server.server_metadata
+                server_metadata: retrieved_server.server_metadata,
             },
-            authcode: "0".to_string(),
         };
+        let _ = set_server_request.node_transport(&mut state).await;
 
-        let mut bytes = serde_json::to_vec(&msg).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        bytes.push(b'\n');
-        state
-            .tcp_tx
-            .send(bytes)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let Ok(current_process_lock) = get_current_process(session.clone(), &state).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        };
+        let current_process = current_process_lock.load();
 
-        Ok(StatusCode::OK)
+        state.server_check_event.send_replace(ServerCheckEvent::Add(retrieved_server.servername));
+  
+
+        let server_state_request = ServerStateRequest {
+            timeout: true
+        };
+        let Ok(status) = server_state_request.node_transport(&state).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR
+        };
+        if !matches!(status, ServerStatus::Up){
+            return StatusCode::OK;
+        } 
+
+        let mut connect_server_request = ConnectServerRequest { 
+            interface: current_process.console_interface.clone() 
+        };
+        let _ = connect_server_request.stream_transport(arc_state).await;
+
+        StatusCode::OK
     } else {
-        Ok(StatusCode::INTERNAL_SERVER_ERROR)
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
 // gets the server from the database, if the incoming request is empty, it will give the current server
 async fn get_server(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<RetrieveElement>,
 ) -> Result<Json<Server>, StatusCode> {
-    let state = arc_state.write().await;
-
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let mut server_to_get = request.element.clone();
-    if state.current_server.is_some() && request.element.is_empty() {
-        server_to_get = state.current_server.clone().unwrap().servername;
+
+    if server_to_get.is_empty(){
+        if let Ok(Some(process)) = get_current_observing_process(session.clone(), &state).await {
+            server_to_get = process
+        } else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
     // A bit unusual to have two ?? but it works in this case
@@ -3340,72 +3646,144 @@ async fn get_server(
     Ok(Json(result))
 }
 
+
+#[axum::debug_handler]
+async fn user_me(auth_session: AuthSession) -> impl IntoResponse {
+    match auth_session.user {
+        Some(user) => Json(FrontendUserResponse {
+            username: user.username,
+        })
+        .into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[axum::debug_handler]
+async fn user_me_full(auth_session: AuthSession, State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+    match auth_session.user {
+        Some(session_user) => {
+            match state.database.get_user_from_database(&session_user.username).await {
+                Ok(user_option) => {
+                    match user_option {
+                        Some(user) => {
+                            Json(
+                                FullFrontendUserResponse { 
+                                    username: user.username, 
+                                    user_perms: user.user_perms, 
+                                    settings: user.settings,
+                                    timestamps: user.timestamps
+                                }
+                            ).into_response()
+                        },
+                        None => return StatusCode::NOT_FOUND.into_response()                     
+                    }
+                }
+                Err(_) => {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                },
+            }
+        },
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+#[axum::debug_handler]
+async fn user_me_console(session: tower_sessions::Session, State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+
+    let current_process_lock;
+    if let Ok(process) = get_current_process(session, &state).await {
+        current_process_lock = process;
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let current_process = current_process_lock.load();
+    
+    let server_state_request = ServerStateRequest { timeout: true };
+    let Ok(status) = server_state_request.node_transport(&state).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    Json(FrontendConsoleInfoResponse { 
+        console_active: current_process.console_interface.active(), 
+        server_status: status 
+    }).into_response()
+}
+
 // get the user from the db
 async fn get_user(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<RetrieveElement>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED.into_response())
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     }
 
-    let result = state
+    let user_option = state
         .database
-        .get_from_database(&request.element)
+        .get_user_from_database(&request.element)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         .unwrap();
-    Ok(Json(result))
+    let Some(user) = user_option else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    Ok(Json(
+        FullFrontendUserResponse {
+            username: user.username,
+            user_perms: user.user_perms,
+            settings: user.settings,
+            timestamps: user.timestamps
+        }
+    ))
 }
 
 // delegate user delection to the DB and returns with relevent status code
 async fn delete_user(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<ModifyElementData>,
 ) -> impl IntoResponse {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec![]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED.into_response())
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     }
+
+    let Element::User { user, .. } = request.element else {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY.into_response());
+    };
 
     let result = state
         .database
-        .remove_user_in_db(request)
+        .remove_user_in_db(user)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
     Ok(result)
 }
 
-// Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
-// samba server and etc
-async fn capabilities(State(arc_state): State<Arc<RwLock<AppState>>>) -> impl IntoResponse {
-    let state = arc_state.write().await;
-    let mut capabilities: Vec<String> = vec![];
-    capabilities.push("all".to_string());
-    Json({ capabilities }).into_response()
-}
 
 
 // a list of users is returned, like alot of other routes, I need to add permissions, and check against those permissions to see if a user
 // can see all the other users, it will delegate the retrival to the database and pass it in as a ApiCalls
 async fn users(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     let users = state
@@ -3414,98 +3792,89 @@ async fn users(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // TODO: use FullFrontendUserResponse 
     Ok(Json(List {
         list: ApiCalls::UserDataList(users),
     }))
 }
 
-#[derive(serde::Deserialize)]
-struct ChangeNodeRequest {
-    node_id: String,
-    server_id: String,
+// Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
+// samba server and etc
+async fn capabilities(State(arc_state): State<Arc<ArcSwap<AppState>>>) -> impl IntoResponse {
+    let state = arc_state.load();
+    let mut capabilities: Vec<String> = vec![];
+    capabilities.push("all".to_string());
+    Json(capabilities).into_response()
 }
 
 #[axum::debug_handler]
 async fn change_node(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<ChangeNodeRequest>,
-) -> Result<StatusCode, StatusCode> {
-    println!("Changing node");
-    let state = arc_state.read().await;
-   // println!("C");
+    Json(request): Json<FrontendChangeNodeRequest>,
+) -> StatusCode {
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    //drop(state);
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED)
+        return StatusCode::UNAUTHORIZED;
     }
 
-    let ws_tx = state.ws_tx.clone();
-    let option_node = {
-        let state = state.clone();
-        state.database.retrieve_nodes(request.node_id.clone()).await
+    let Some(node) = state.database.retrieve_nodes(request.node_id.clone()).await else {
+        return StatusCode::NOT_FOUND;
     };
+
+    let _ = state.server_check_event.send(ServerCheckEvent::Clear);
     
-    drop(state);
 
-    if let Some(node) = option_node {
-        {
-            // let termination_payload = MessagePayload {
-            //     r#type: "end_conn".to_string(),
-            //     message: "".to_string(),
-            //     authcode: "0".to_string(),
-            // };
-
-            // let termination_bytes = serde_json::to_vec(&termination_payload).unwrap_or_default();
-
-            // if let Some(tx) = &arc_state.write().await.internal_tx {
-            //     let _ = tx.send(termination_bytes);
-            // }
-            arc_state.write().await.cancel_current_conn.cancel();
-
-            {
-                let mut state = arc_state.write().await;
-                state.current_node = NodeAndTCP {
-                    name: node.nodename.clone(),
-                    ip: node.ip.clone(),
-                    ..Default::default()
-                };
-            }
-
-            tokio::spawn(async move {
-                let _ = connect_to_server(arc_state.clone(), node.ip.clone(), ws_tx.clone(), false, false).await;
-            });
-
+    if let Some(current_node) = &state.current_node {    
+        if let Some(connection) = &current_node.connection {
+            connection.end_connection();
         }
-
-        Ok(StatusCode::OK)
-    } else {
-        println!("Error: node not found");
-        Err(StatusCode::INTERNAL_SERVER_ERROR)
     }
+
+    if let Err(e) = establish_connection(arc_state, node.ip, true).await{
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+
+    StatusCode::OK
 }
 
 // A list of nodes in a k8s cluster is returned, nothing is returned if there is not a client (k8s support is off)
 async fn get_nodes(
-    State(arc_state): State<Arc<RwLock<AppState>>>, 
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     headers: HeaderMap,
-    auth_session: AuthSession
+    auth_session: AuthSession,
 ) -> impl IntoResponse {
-    let mut state = arc_state.write().await;
+    let mut state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
-        return Err(StatusCode::UNAUTHORIZED.into_response())
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     }
 
-    let mut node_list: Vec<NodeAndTCP> = vec![];
+    let mut node_list: Vec<NodeWithConn> = vec![];
 
-    if let Clients::K8s(client) = state.client.clone() {
-        match kubernetes::list_node_info(client).await {
+    if let OrchestratorClients::K8sLocal(client) = state.client.clone() {
+        let request = ListNodeInfoRequest { 
+            // connection: client 
+        };
+        match request.execute_locally(client).await {
             Ok(nodes) => {
-                node_list.extend(nodes.clone());
+                node_list.extend(nodes);
+            }
+            Err(err) => {
+                eprintln!("Error listing nodes: {}", err);
+            }
+        }
+    } else if let OrchestratorClients::K8sRemote(client) = state.client.clone() {
+        let request = ListNodeInfoRequest { 
+            // connection: client 
+        };
+        match request.execute_remote(client).await {
+            Ok(nodes) => {
+                node_list.extend(nodes);
             }
             Err(err) => {
                 eprintln!("Error listing nodes: {}", err);
@@ -3515,39 +3884,40 @@ async fn get_nodes(
 
     match state.database.fetch_all_nodes().await {
         Ok(nodes) => {
-            for node in nodes {
-                let new_node = NodeAndTCP {
-                    name: node.nodename,
-                    ip: node.ip,
-                    nodetype: node.nodetype,
+            let new_nodes = nodes.iter().map(|node| {
+                NodeWithConn {
+                    name: node.nodename.clone(),
+                    ip: node.ip.clone(),
+                    nodetype: node.nodetype.clone(),
                     ..Default::default()
-                };
-
-                let exists = node_list.iter().any(|n| n.name == new_node.name);
-
-                if !exists {
-                    node_list.push(new_node);
                 }
-            }
+            }).collect::<Vec<NodeWithConn>>();
+            node_list.extend(new_nodes);
+
         }
         Err(err) => eprintln!("Error fetching DB nodes: {}", err),
     }
 
-    for node in node_list.clone() {
-        let exists = state.additonal_node_tcp.iter().any(|n| n.name == node.name);
-        if !exists {
-            state.additonal_node_tcp.push(node);
-        }
-    }
+    let final_nodes = node_list.iter()
+        .filter(|n| !state.additonal_nodes.contains_key(&n.name))
+        .map(|n| n.clone())
+        .collect::<Vec<NodeWithConn>>();
+ 
+    let state: AppState = (*arc_state.load_full()).clone();
+    for node in final_nodes {
+        state.additonal_nodes.insert(node.name.clone(), node.clone());
+    };
+    arc_state.store(Arc::new(state));
 
     let regular_node_list: Vec<Node> = node_list
         .into_iter()
         .map(|node_and_tcp| Node {
             nodename: node_and_tcp.name,
             ip: node_and_tcp.ip,
-            nodestatus: NodeStatus::Unknown,
+            node_enabled: NodeEnabled::Unknown,
             nodetype: node_and_tcp.nodetype,
             k8s_type: node_and_tcp.k8s_type,
+            timestamps: node_and_tcp.timestamps,
         })
         .collect();
 
@@ -3557,11 +3927,11 @@ async fn get_nodes(
 }
 
 async fn get_servers(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
-    headers: HeaderMap
+    headers: HeaderMap,
 ) -> Result<Json<List>, StatusCode> {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return Err(StatusCode::UNAUTHORIZED);
@@ -3575,7 +3945,6 @@ async fn get_servers(
     result
 }
 
-
 // Creates a new type for authsession with our custom backend
 pub type AuthSession = axum_login::AuthSession<Backend>;
 
@@ -3586,18 +3955,24 @@ pub struct Claims {
     pub iat: usize,
     pub user: String,
     pub user_perms: Vec<UserPerm>,
+    pub settings: UserSettings,
+    pub user_type: UserType,
+    pub timestamps: UserTimestamps
 }
 
 // Our custom backend, which only hash a list of users
 #[derive(Clone)]
 pub struct Backend {
     pub users: HashMap<String, User>,
-    pub database: Database
+    pub database: Database,
 }
 
 impl Backend {
     fn new(database: Database) -> Backend {
-        Backend { users: HashMap::new(), database }
+        Backend {
+            users: HashMap::new(),
+            database,
+        }
     }
     // fn get_user() -> {
     // }
@@ -3614,11 +3989,15 @@ impl AuthnBackend for Backend {
         &self,
         token: Self::Credentials,
     ) -> Result<Option<Self::User>, Self::Error> {
-        let user = resolve_jwt(&token).ok().map(|data| User {
-            username: data.claims.user,
-            password_hash: None,
-            user_perms: data.claims.user_perms,
-        });
+        let user = resolve_jwt(&token).ok().map(|data| 
+            User { 
+                username: data.claims.user, 
+                password_hash: None,
+                user_perms: data.claims.user_perms, 
+                user_type: data.claims.user_type, 
+                settings: data.claims.settings,
+                timestamps: data.claims.timestamps
+            });
         Ok(user)
     }
 
@@ -3627,18 +4006,20 @@ impl AuthnBackend for Backend {
     }
 }
 
-fn resolve_token_perms(state: AppState, token: String) -> Vec<UserPerm> {
+// TODO: consider if i need state at all to resolve token perms
+fn resolve_token_perms(state: &AppState, token: String) -> Vec<UserPerm> {
     let mut tokens = Vec::new();
-    if let Some(env_token) = get_env_var_or_arg::<String>("HEADER_TOKEN", Some(String::new())){
+    if let Some(env_token) = get_env_var_or_arg::<String>("HEADER_TOKEN", Some(String::new())) {
         tokens.push(env_token.to_string());
     }
-    if tokens.iter().any(|authorized_token| token == *authorized_token){
-        vec![
-            UserPerm {
-                perm: "admin".to_string(),
-                scope: "all".to_string()
-            }
-        ]
+    if tokens
+        .iter()
+        .any(|authorized_token| token == *authorized_token)
+    {
+        vec![UserPerm {
+            perm: "admin".to_string(),
+            scope: "all".to_string(),
+        }]
     } else {
         vec![]
     }
@@ -3657,7 +4038,6 @@ fn resolve_jwt(token: &str) -> Result<TokenData<Claims>, StatusCode> {
     )
     .map_err(|_| StatusCode::UNAUTHORIZED)
 }
-
 
 // LoginData arrives as just a user and password
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -3695,22 +4075,20 @@ async fn sign_out(mut auth_session: AuthSession) -> Result<Response, StatusCode>
 #[axum::debug_handler]
 async fn sign_in(
     mut auth_session: AuthSession,
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     Form(request): Form<LoginData>,
 ) -> Result<Response, StatusCode> {
-    let state = arc_state.write().await;
+    let state = arc_state.load();
 
     let user = state
         .database
         .retrieve_user(request.user.clone())
         .await
         .ok_or(StatusCode::UNAUTHORIZED)?;
+
     let password_valid = verify_password(request.password, user.password_hash.unwrap())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if !password_valid {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
     if !password_valid {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -3719,6 +4097,9 @@ async fn sign_in(
         username: user.username,
         password_hash: None,
         user_perms: user.user_perms,
+        user_type: user.user_type,
+        settings: user.settings,
+        timestamps: user.timestamps
     };
 
     if let Err(e) = auth_session.login(&user).await {
@@ -3733,22 +4114,6 @@ async fn sign_in(
         }),
     )
         .into_response())
-}
-
-#[derive(serde::Serialize)]
-struct UserResponse {
-    username: String,
-}
-
-#[axum::debug_handler]
-async fn user_me(auth_session: AuthSession) -> impl IntoResponse {
-    match auth_session.user {
-        Some(user) => Json(UserResponse {
-            username: user.username,
-        })
-        .into_response(),
-        None => StatusCode::UNAUTHORIZED.into_response(),
-    }
 }
 
 // Simple way to check if the passwords correct with bycrypt, considering the hash and normal password
@@ -3793,10 +4158,10 @@ async fn serve_html_with_replacement(
 // this ensures that by default things are redirected to index.html, otherwised passed on normally
 // and served, if its html, it will serve it with its replacement
 async fn handle_static_request(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, StatusCode> {
-    let state = arc_state.read().await;
+    let state = arc_state.load();
     let path = req.uri().path();
 
     let file = if path == "/" || path.is_empty() {
@@ -3814,168 +4179,129 @@ async fn handle_static_request(
             .unwrap()),
     }
 }
+#[derive(Deserialize, Serialize)]
+struct FileChunk {
+    file_name: String,
+    file_chunk_offset: Option<u64>,
+    file_chunk_size: Option<u64>,
+}
 
-// This will get the content of a file from gameserver, it will use the custom Tcp filesystem I created
-// it will ensure it is not a path escape
-// then return the file content
-async fn get_files_content(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+#[allow(unused)]
+async fn patch_files_content(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
     Json(request): Json<FileChunk>,
-) -> Result<impl IntoResponse, impl IntoResponse> {
-    let state = arc_state.read().await;
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    if !authorized {
-        return Err(StatusCode::UNAUTHORIZED.into_response())
-    }
-
-
-    let (tcp_tx, tcp_rx) = {
-        let state = arc_state.read().await;
-        (state.tcp_tx.clone(), state.tcp_tx.subscribe())
-    };
-
-    let mut tcp_fs = TcpFs::new(tcp_tx, tcp_rx);
-    let mut base_path = RemoteFileSystem::new("server", Some(tcp_fs.clone()));
-
-    let user_input = request.file_name.trim_start_matches('/');
-
-    let requested_path = base_path
-        .join(user_input)
-        .canonicalize()
-        .await
-        .map_err(|e| {
-            eprintln!("Invalid path: {}", e);
-            (StatusCode::BAD_REQUEST, "Invalid path").into_response()
-        })?;
-
-    let (dir_path, file_name) = match (requested_path.parent(), requested_path.file_name()) {
-        (Some(dir), Some(file)) => (dir.to_path_buf(), file.to_os_string()),
-        _ => {
-            eprintln!("Could not split path into directory and file");
-            return Err((StatusCode::BAD_REQUEST, "Invalid path structure").into_response());
-        }
-    };
-
-    let full_path = dir_path.join(&file_name);
-    let file_chunk = FileChunk {
-        file_name: full_path.to_string_lossy().to_string(),
-        file_chunk_offet: request.file_chunk_offet,
-        file_chunk_size: request.file_chunk_size,
-    };
-
-    let content = tcp_fs
-        .get_files_content(file_chunk)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to read file").into_response())?;
-
-    Ok(Json(content))
+) -> impl IntoResponse {
+    
+    StatusCode::SERVICE_UNAVAILABLE.into_response()
 }
 
+
+// This will get the content of a file from gameserver, it will use the custom Tcp filesystem I created
+// it will ensure it is not a path escape
+#[allow(unused)]
+async fn get_files_content(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    auth_session: AuthSession,
+    headers: HeaderMap,
+    Json(request): Json<FileChunk>,
+) -> impl IntoResponse {
+    let state = arc_state.load();
+
+    let authorized = authorize(
+        &state,
+        auth_session,
+        headers.clone(),
+        vec!["manager".to_string()],
+    )
+    .await;
+    if !authorized {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
+    let file_path = request.file_name;
+
+    let mut state: AppState = (*arc_state.load_full()).clone();
+    state.filesystem.create_state(0, "/".to_string()).await;
+    state.filesystem.set_sandboxed_location("server/".to_string());
+    arc_state.store(Arc::new(state));
+    let state = arc_state.load();
+
+    let mut fs = state.filesystem.clone();
+    let file = fs.try_create_request_in_directory(file_path.clone(), request.file_chunk_offset, request.file_chunk_size).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let inner_arc_state = Arc::clone(&arc_state);
+    let task_end = Arc::new(CancellationToken::new());
+
+    let starting_cursor_position = request.file_chunk_offset;
+    let ending_cursor_position = request.file_chunk_size;
+
+    let mut request = FileDownloadRequest::new(file, task_end.clone());
+
+    let raw_stream = request.stream_transport(inner_arc_state).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    let file_bytes = Arc::new(Mutex::new(Vec::new()));
+
+    let inner_file_bytes = file_bytes.clone();
+    let inner_task_end = task_end.clone();
+    tokio::spawn(async move {
+        inner_file_bytes.lock().await.extend(FileSystemHandler::load_file_content(raw_stream, Direction::Server,  inner_task_end)
+            .await
+        );
+    });
+
+    let mut filesystem = state.filesystem.clone();
+    let inner_file_path = file_path.clone();
+
+
+    tokio::spawn(async move {
+        let _ = filesystem.set_cursor(0, starting_cursor_position, ending_cursor_position);
+        let _ = filesystem.download(inner_file_path).await;
+        println!("done with download");
+    });
+
+    task_end.cancelled().await;
+
+    if let Ok(file_content) = String::from_utf8(file_bytes.lock().await.to_vec()) {
+        Ok(Json(file_content).into_response())
+    } else {
+        Err(StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+
 // Gets a list of files and return to to things like the filebrowser
+#[allow(unused)]
+#[axum::debug_handler]
 pub async fn get_files(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
     headers: HeaderMap,
     auth_session: AuthSession,
     Json(request): Json<IncomingMessage>,
 ) -> impl IntoResponse {
-    let (tcp_tx, tcp_rx) = {
-        let state = arc_state.read().await;
-        (state.tcp_tx.clone(), state.tcp_tx.subscribe())
-    };
-    let state = arc_state.read().await;
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    drop(state);
+    let mut state = arc_state.load();
 
-    let tcp_fs = TcpFs::new(tcp_tx, tcp_rx);
-
-    let user_input = request.message.trim_start_matches('/');
-
-    let fs_path = if user_input.is_empty() {
-        "server".to_string()
-    } else if user_input == "server" {
-        "server".to_string()
-    } else if user_input.starts_with("server/") {
-        user_input.to_string()
-    } else {
-        format!("server/{}", user_input)
-    };
-
-    let mut requested_path = match timeout(
-        Duration::from_secs(5),
-        RemoteFileSystem::new(&fs_path, Some(tcp_fs)).canonicalize(),
-    )
-    .await
-    {
-        Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            eprintln!("Invalid path '{}': {}", fs_path, e);
-            return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
-        }
-        Err(_) => {
-            eprintln!("Timeout resolving '{}'", fs_path);
-            return (StatusCode::GATEWAY_TIMEOUT, "Request timed out").into_response();
-        }
-    };
-
-    let is_dir = match timeout(Duration::from_secs(3), requested_path.is_dir()).await {
-        Ok(Ok(true)) => true,
-        Ok(Ok(false)) => {
-            eprintln!("Path is not a directory: '{}'", requested_path.to_string());
-            return (StatusCode::BAD_REQUEST, "Path is not a directory").into_response();
-        }
-        Ok(Err(e)) => {
-            eprintln!("Error checking dir '{}': {}", requested_path.to_string(), e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to check directory",
-            )
-                .into_response();
-        }
-        Err(_) => {
-            eprintln!("Timeout checking dir '{}'", requested_path.to_string());
-            return (StatusCode::GATEWAY_TIMEOUT, "Request timed out").into_response();
-        }
-    };
-
-    let entries = match timeout(Duration::from_secs(20), requested_path.read_dir()).await {
-        Ok(Ok(list)) => list,
-        Ok(Err(e)) => {
-            eprintln!(
-                "Failed to read directory '{}': {}",
-                requested_path.to_string(),
-                e
-            );
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to read directory",
-            )
-                .into_response();
-        }
-        Err(_) => {
-            eprintln!("Timeout reading dir '{}'", requested_path.to_string());
-            return (StatusCode::GATEWAY_TIMEOUT, "Request timed out").into_response();
-        }
-    };
-
-    let mut items = Vec::with_capacity(entries.len());
-    for mut entry in entries {
-        if let Some(entry_name) = entry.file_name().unwrap().to_str() {
-            if let Ok(is_dir) = entry.is_dir().await {
-                items.push(if is_dir {
-                    FsItem::Folder(entry_name.to_string())
-                } else {
-                    FsItem::File(entry_name.to_string())
-                });
-            }
-        }
+    let mut location = request.message.clone();
+    if !(location.starts_with("server") || location.starts_with("/server")){
+        location = format!("server/{}", location);
     }
 
-    Json(List {
-        list: ApiCalls::FileDataList(items),
-    })
-    .into_response()
+    let request = LsRequest {
+        id: 0,
+        location,
+    };
+    match request.node_transport(&mut state).await {
+        Ok(response) => {
+            Json(response).into_response()
+        }
+        Err(e) => {
+            println!("Got an error in get_files {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        },
+    }
 }
 
 fn get_auth_bearer(headers: HeaderMap) -> Option<String> {
@@ -3985,156 +4311,181 @@ fn get_auth_bearer(headers: HeaderMap) -> Option<String> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|token| token.to_string())
 }
-// This is crucial for authentication, it will take a next for redirects, and a jwk to verify the claim with, then it grants the claim for the current session
-// and redirects the user to their original destination
-#[derive(Deserialize)]
-pub struct AuthenticateParams {
-    next: String,
-    jwk: String,
-}
 
-pub async fn stream_file_download(
-    State(arc_state): State<Arc<RwLock<AppState>>>,
-    auth_session: AuthSession,
-    headers: HeaderMap,
-    axum::extract::Path(file_path): axum::extract::Path<String>,
-) -> Result<Response<Body>, StatusCode> {
-    let state = arc_state.read().await;
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    if !authorized {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    drop(state);
+// fn normalize_and_secure_path(path: &str) -> Result<String, StatusCode> {
+//     use std::path::{Component, PathBuf};
 
+//     let path = path.trim();
 
-    let tcp_fs = {
-        let state = arc_state.read().await;
-        let (tcp_tx, tcp_rx) = (state.tcp_tx.clone(), state.tcp_tx.subscribe());
-        Arc::new(Mutex::new(TcpFs::new(tcp_tx, tcp_rx)))
-    };
+//     let path_buf = PathBuf::from(path);
 
-    let decoded_path = urlencoding::decode(&file_path)
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .to_string();
+//     let mut normalized = PathBuf::new();
+//     for component in path_buf.components() {
+//         match component {
+//             Component::Normal(part) => normalized.push(part),
+//             Component::RootDir => {
+//                 continue;
+//             }
+//             Component::CurDir => {
+//                 continue;
+//             }
+//             Component::ParentDir => {
+//                 if normalized.components().count() > 0 {
+//                     normalized.pop();
+//                 }
+//             }
+//             _ => {
+//                 return Err(StatusCode::BAD_REQUEST);
+//             }
+//         }
+//     }
 
-    let normalized_path = normalize_and_secure_path(&decoded_path)?;
+//     let normalized_str = normalized.to_string_lossy().to_string();
 
-    let metadata = {
-        let mut fs = tcp_fs.lock().await;
-        let mut remote_fs = RemoteFileSystem::new(&normalized_path, Some((*fs).clone()));
+//     let server_prefix = "server/";
+//     let final_path = if normalized_str.starts_with(server_prefix) {
+//         normalized_str
+//     } else if normalized_str.is_empty() {
+//         return Err(StatusCode::BAD_REQUEST);
+//     } else {
+//         format!("{}{}", server_prefix, normalized_str)
+//     };
 
-        let is_file = remote_fs.is_file().await.map_err(|e| {
-            eprintln!("Error checking if path is file: {}", e);
-            StatusCode::NOT_FOUND
-        })?;
+//     if !final_path.starts_with(server_prefix) {
+//         eprintln!("Path traversal attempt blocked: {} -> {}", path, final_path);
+//         return Err(StatusCode::FORBIDDEN);
+//     }
 
-        if !is_file {
-            return Err(StatusCode::BAD_REQUEST);
-        }
+//     if final_path.contains('\0') {
+//         eprintln!("Null byte in path blocked: {}", final_path);
+//         return Err(StatusCode::BAD_REQUEST);
+//     }
 
-        remote_fs.ensure_metadata().await.map_err(|e| {
-            eprintln!("Error getting metadata: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-        remote_fs.cached_metadata.clone()
-    };
-
-    let file_size = metadata.as_ref().and_then(|m| m.file_size);
-    let chunk_size = 64 * 1024;
-
-    let stream = TcpFileStream::new(
-        tcp_fs.clone(),
-        normalized_path.clone(),
-        file_size,
-        chunk_size,
-    );
-
-    let body = Body::from_stream(stream);
-
-    let filename = std::path::Path::new(&normalized_path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("download");
-
-    let mut response = Response::new(body);
-    let headers = response.headers_mut();
-
-    headers.insert(
-        header::CONTENT_TYPE,
-        "application/octet-stream".parse().unwrap(),
-    );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", filename)
-            .parse()
-            .unwrap(),
-    );
-
-    if let Some(size) = file_size {
-        headers.insert(header::CONTENT_LENGTH, size.to_string().parse().unwrap());
-    } else {
-        headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
-    }
-
-    Ok(response)
-}
-fn normalize_and_secure_path(path: &str) -> Result<String, StatusCode> {
-    use std::path::{Component, Path, PathBuf};
-
-    let path = path.trim();
-
-    let path_buf = PathBuf::from(path);
-
-    let mut normalized = PathBuf::new();
-    for component in path_buf.components() {
-        match component {
-            Component::Normal(part) => normalized.push(part),
-            Component::RootDir => {
-                continue;
-            }
-            Component::CurDir => {
-                continue;
-            }
-            Component::ParentDir => {
-                if normalized.components().count() > 0 {
-                    normalized.pop();
-                }
-            }
-            _ => {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-        }
-    }
-
-    let normalized_str = normalized.to_string_lossy().to_string();
-
-    let server_prefix = "server/";
-    let final_path = if normalized_str.starts_with(server_prefix) {
-        normalized_str
-    } else if normalized_str.is_empty() {
-        return Err(StatusCode::BAD_REQUEST);
-    } else {
-        format!("{}{}", server_prefix, normalized_str)
-    };
-
-    if !final_path.starts_with(server_prefix) {
-        eprintln!("Path traversal attempt blocked: {} -> {}", path, final_path);
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    if final_path.contains('\0') {
-        eprintln!("Null byte in path blocked: {}", final_path);
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    Ok(final_path)
-}
+//     Ok(final_path)
+// }
 
 // Unit tests
 #[cfg(test)]
 mod tests {
+    //use std::any::Any;
+
+    use serial_test::serial;
+
     use super::*;
+
+    #[allow(unused)]
+    async fn create_app_state_for_tests()
+    -> Result<AppState, Box<dyn std::error::Error + Send + Sync>> {
+        let conn = first_connection().await?;
+        let database = database::Database::new(Some(conn));
+
+        let database_conn_result = database.ensure_database_conn().await;
+
+        ensure_admin_user(database.clone()).await;
+
+        if let Err(err) = database_conn_result {
+            println!("{}", err);
+        }
+
+        let base_path = std::env::var("SITE_URL")
+            .map(|s| {
+                let mut s = s.trim().to_string();
+                if !s.is_empty() {
+                    if !s.starts_with('/') {
+                        s.insert(0, '/');
+                    }
+                    if s.ends_with('/') && s != "/" {
+                        s.pop();
+                    }
+                }
+                s
+            })
+            .unwrap_or_default();
+
+        // Overrides for testing or specific cases where how it works a setup may be diffrent
+        let enable_k8s_client: bool = get_env_var_or_arg("ENABLE_K8S_CLIENT", Some(true)).unwrap();
+
+        // creates a websocket broadcase and tcp channels
+        let (ws_tx, _) = broadcast::channel::<String>(CHANNEL_BUFFER_SIZE);
+
+        // sets the client to be none by default unless this is ran the stanard way which will be ran with the appropriate feature-flag
+        // which will set the k8s client
+        let mut client: Clients = Clients::None;
+        if enable_k8s_client && K8S_WORKS {
+            client = Clients::K8sLocal(K8sLocalClient {
+                k8s_client: Client::try_default().await?,
+                docker_info: String::new(),
+            });
+        }
+
+        let mut nodes: DashMap<String, NodeWithConn> = DashMap::new();
+        if let Ok(db_nodes) = database.fetch_all_nodes().await {
+            nodes = db_nodes
+                .into_iter()
+                .map(|node| (node.nodename, NodeWithConn {
+                    name: node.nodename,
+                    nodetype: node.nodetype,
+                    ip: node.ip,
+                    ..Default::default()
+                }))
+                .collect()
+        }
+
+        let mut rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>> = None;
+        if let Ok(retrived_db) = database.get_settings().await {
+            if retrived_db.enabled_rcon {
+                rcon_connection = match Connection::builder()
+                    .enable_minecraft_quirks(true)
+                    .connect(&retrived_db.rcon_url, &retrived_db.rcon_password)
+                    .await
+                {
+                    Ok(conn) => Some(Arc::new(Mutex::new(conn))),
+                    Err(e) => {
+                        eprintln!("Failed to connect to RCON: {}", e);
+                        None
+                    }
+                }
+            }
+        }
+
+        let current_server = None;
+        // if !(database.get_settings().await?.current_server.into_server() == Server::default()) {
+        //     current_server = Some(database.get_settings().await?.current_server.into_server())
+        // }
+
+        let (fs_sender_tx, fs_sender_rx) = flume::unbounded();
+        let filesystem =
+            FileSystemHandler::new(fs_sender_tx, fs_sender_rx, Direction::Server);
+        // filesystem.set_start_delimiter("\\f".as_bytes().to_vec());
+        // filesystem.set_end_delimiter("//f".as_bytes().to_vec());
+
+        // let cached_status_type = watch::channel(String::new()).0;
+        let server_check_event = watch::channel(ServerCheckEvent::None).0;
+
+  
+        let state: AppState = AppState {
+            // tx: tx,
+            // rx: rx,
+            // ws_tx: ws_tx.clone(),
+            // ws_rx: ws_rx.resubscribe(),
+            // server_console: None,
+            base_path: base_path.clone(),
+            current_node: None,
+            database: database.clone(),
+            client,
+            additonal_nodes: nodes,
+            // cached_status_type,
+            // poll_server_event: Arc::new(Notify::new()),
+            // rcon_connection,
+            // current_server,
+            lock: Arc::new(AtomicBool::new(false)),
+            filesystem,
+            user_clients: Arc::new(DashMap::new()),
+            server_processes: Arc::new(DashMap::new()),
+            server_check_event,
+        };
+        Ok(state)
+    }
 
     /*
     shared tests (which should work on both bare-metal and k8s)
@@ -4143,29 +4494,20 @@ mod tests {
         use super::*;
         use crate::database::{Database, Element};
 
-
-        async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>> {
+        async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>>
+        {
             let conn = first_connection().await?;
             let database: Database = database::Database::fix_connection(Some(conn)).await;
-            database.ensure_database_conn().await.expect("Failed to ensure db structure");
+            database
+                .ensure_database_conn()
+                .await
+                .expect("Failed to ensure db structure");
             Ok(database)
         }
-        // #[cfg(not(any(feature = "full-stack", feature = "docker", feature = "database")))]
-        // async fn create_db_for_tests() -> Result<Database, String> {
-        //     let database = Database::new(None);
-        //     database.ensure_database_conn().await.expect("Failed to ensure db structure");
-        //     Ok(database)
-        // }
-
-        // #[cfg(any(feature = "full-stack", feature = "docker", feature = "database"))]
-        // async fn create_db_for_tests() -> Result<Database, sqlx::Error> {
-        //     let conn = first_connection().await?;
-        //     let database = database::Database::new(Some(conn));
-        //     database.ensure_database_conn().await.expect("Failed to ensure db structure");
-        //     Ok(database)
-        // }
 
         mod users {
+            use serial_test::serial;
+
             use super::*;
 
             #[tokio::test]
@@ -4174,28 +4516,20 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let user = ModifyElementData {
-                    element: Element::User {
-                        user: "kk".to_owned(),
-                        password: "ddd".to_owned(),
-                        user_perms: vec![],
-                    },
-                    require_auth: true,
-                    jwt: "".to_owned(),
+                let password_hash = bcrypt::hash("ddd".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
+                let user = User { 
+                    username: "kk".to_string(), 
+                    password_hash: Some(password_hash), 
+                    user_perms: vec![],
+                    user_type: UserType::Regular, 
+                    settings: UserSettings::default(),
+                    timestamps: UserTimestamps::default()
                 };
 
                 let _ = database.create_user_in_db(user).await.expect("Failed");
 
                 let remove_user_result = database
-                    .remove_user_in_db(ModifyElementData {
-                        element: Element::User {
-                            user: "kk".to_owned(),
-                            password: "ddd".to_owned(),
-                            user_perms: vec![],
-                        },
-                        jwt: "".to_string(),
-                        require_auth: false,
-                    })
+                    .remove_user_in_db("kk".to_string())
                     .await;
 
                 assert!(remove_user_result.is_ok());
@@ -4207,19 +4541,17 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let user = ModifyElementData {
-                    element: Element::User {
-                        user: "kk".to_owned(),
-                        password: "ddd".to_owned(),
-                        user_perms: vec![
-                            UserPerm { 
-                                perm: "test".to_string(), 
-                                scope: "all".to_string()
-                            }
-                        ],
-                    },
-                    require_auth: true,
-                    jwt: "".to_owned(),
+                let password_hash = bcrypt::hash("ddd".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
+                let user = User { 
+                    username: "kk".to_string(), 
+                    password_hash: Some(password_hash), 
+                    user_perms: vec![UserPerm {
+                            perm: "test".to_string(),
+                            scope: "all".to_string(),
+                        }],
+                    user_type: UserType::Regular, 
+                    settings: UserSettings::default(),
+                    timestamps: UserTimestamps::default()
                 };
 
                 let _ = database.create_user_in_db(user).await;
@@ -4227,12 +4559,13 @@ mod tests {
                 let retrieved_user_option = database.retrieve_user("kk".to_string()).await;
 
                 if let Some(retrieved_user) = retrieved_user_option {
-                    assert_eq!(retrieved_user.user_perms, vec![
-                        UserPerm { 
-                            perm: "test".to_string(), 
+                    assert_eq!(
+                        retrieved_user.user_perms,
+                        vec![UserPerm {
+                            perm: "test".to_string(),
                             scope: "all".to_string()
-                        }
-                    ]);
+                        }]
+                    );
                 } else {
                     panic!();
                 }
@@ -4244,15 +4577,8 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let user = ModifyElementData {
-                    element: Element::User {
-                        user: "kk".to_owned(),
-                        password: "ddd".to_owned(),
-                        user_perms: vec![],
-                    },
-                    require_auth: true,
-                    jwt: "".to_owned(),
-                };
+                let password_hash = bcrypt::hash("ddd".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
+                let user = User { username: "kk".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
 
                 let create_user_result = database.create_user_in_db(user).await;
                 assert!(create_user_result.is_ok());
@@ -4264,25 +4590,10 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let user_a = ModifyElementData {
-                    element: Element::User {
-                        user: "A".to_owned(),
-                        password: "test".to_owned(),
-                        user_perms: vec![],
-                    },
-                    require_auth: true,
-                    jwt: "".to_owned(),
-                };
+                let password_hash = bcrypt::hash("test".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
 
-                let user_b = ModifyElementData {
-                    element: Element::User {
-                        user: "A".to_owned(),
-                        password: "test".to_owned(),
-                        user_perms: vec![],
-                    },
-                    require_auth: true,
-                    jwt: "".to_owned(),
-                };
+                let user_a = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
+                let user_b = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
 
                 let _ = database.create_user_in_db(user_a).await;
                 let result_b = database.create_user_in_db(user_b).await;
@@ -4292,6 +4603,8 @@ mod tests {
         }
 
         mod nodes {
+            use serial_test::serial;
+
             use super::*;
 
             #[tokio::test]
@@ -4303,10 +4616,11 @@ mod tests {
                 let node = ModifyElementData {
                     element: Element::Node(Node {
                         nodename: "main".to_string(),
-                        ip: StaticLocalUrl.to_string(),
-                        nodestatus: NodeStatus::Unknown,
-                        nodetype: NodeType::Custom,
+                        ip: STATIC_LOCAL_URL.to_string(),
+                        node_enabled: NodeEnabled::Unknown,
+                        nodetype: NodeType::Custom(None),
                         k8s_type: K8sType::Unknown,
+                        timestamps: NodeTimestamps::default()
                     }),
                     jwt: "".to_string(),
                     require_auth: true,
@@ -4327,20 +4641,32 @@ mod tests {
     /*
     k8s and sqlx tasks
     */
-    #[cfg(any(feature = "full-stack", feature = "docker", feature = "database"))]
+    #[cfg(any(feature = "full-stack"))]
     mod k8s {
         use super::*;
         use crate::database::Database;
-        use sqlx::types::Json;
 
-        async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>> {
+        async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>>
+        {
             let conn = first_connection().await?;
             let database: Database = database::Database::fix_connection(Some(conn)).await;
-            database.ensure_database_conn().await.expect("Failed to ensure db structure");
+            database
+                .ensure_database_conn()
+                .await
+                .expect("Failed to ensure db structure");
             Ok(database)
         }
 
+        // #[tokio::test]
+        // #[serial]
+        // async fn has_k8s_client(){
+        //     Client::try_default().await?;
+        //     assert!(true);
+        // }
+
         mod server {
+            use serial_test::serial;
+
             use super::*;
 
             #[tokio::test]
@@ -4350,20 +4676,21 @@ mod tests {
                 database.clear_db().await.expect("Failed to clear DB");
 
                 let server = ModifyElementData {
-                    element: database::databasespec::Element::Server(Server {
+                    element: Element::Server(Server {
                         servername: "test".to_string(),
                         provider: "".to_string(),
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Node {
+                        node: Some(Node {
                             nodename: "test".to_string(),
                             ip: "127.0.0.1:8080".to_string(),
-                            nodestatus: NodeStatus::Unknown,
-                            nodetype: NodeType::Custom,
+                            node_enabled: NodeEnabled::Unknown,
+                            nodetype: NodeType::Custom(None),
                             k8s_type: K8sType::Unknown,
-                        },
-                        server_metadata: ServerMetadata::default()
+                            timestamps: NodeTimestamps::default()
+                        }),
+                        server_metadata: Some(ServerMetadata::default()),
                     }),
                     jwt: "".to_string(),
                     require_auth: false,
@@ -4386,20 +4713,21 @@ mod tests {
                 database.clear_db().await.expect("Failed to clear DB");
 
                 let server = ModifyElementData {
-                    element: database::databasespec::Element::Server(Server {
+                    element: Element::Server(Server {
                         servername: "".to_string(),
                         provider: "".to_string(),
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Node {
+                        node: Some(Node {
                             nodename: "test".to_string(),
                             ip: "127.0.0.1:8080".to_string(),
-                            nodestatus: NodeStatus::Unknown,
-                            nodetype: NodeType::Custom,
+                            node_enabled: NodeEnabled::Unknown,
+                            nodetype: NodeType::Custom(None),
                             k8s_type: K8sType::Unknown,
-                        },
-                        server_metadata: ServerMetadata::default()
+                            timestamps: NodeTimestamps::default()
+                        }),
+                        server_metadata: Some(ServerMetadata::default()),
                     }),
                     jwt: "".to_string(),
                     require_auth: false,
@@ -4411,15 +4739,18 @@ mod tests {
         }
 
         mod node_connection {
+            use serial_test::serial;
+
             use super::*;
 
             #[tokio::test]
             #[serial]
             async fn try_initial_connection_test() {
                 let (ws_tx, _) = broadcast::channel::<String>(CHANNEL_BUFFER_SIZE);
-                let (tcp_tx, _) = broadcast::channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
+                let (tx, _) = broadcast::channel::<Vec<u8>>(CHANNEL_BUFFER_SIZE);
 
-                let tcp_url = get_env_var_or_arg("TCPURL", Some(StaticTcpUrl.to_string())).unwrap();
+                let node_url =
+                    get_env_var_or_arg("NODEURL", Some(STATIC_NODE_URL.to_string())).unwrap();
 
                 let initial_connection_attempts: u64 =
                     get_env_var_or_arg("INITIAL_CONNECTION_ATTEMPTS", Some(5)).unwrap();
@@ -4427,16 +4758,14 @@ mod tests {
                 let initial_connection_timeout: u64 =
                     get_env_var_or_arg("INITIAL_CONNECTION_TIMEOUT", Some(2)).unwrap();
 
-                let state = Arc::new(RwLock::new(AppState::default()));
+                let state = Arc::new(ArcSwap::new(Arc::new(create_app_state_for_tests().await.unwrap())));
 
                 let result = try_initial_connection(
                     initial_connection_attempts,
                     initial_connection_timeout,
                     false,
                     &state,
-                    tcp_url,
-                    &ws_tx,
-                    tcp_tx,
+                    node_url,
                 )
                 .await;
 
@@ -4445,5 +4774,4 @@ mod tests {
         }
     }
 
-    mod http {}
 }

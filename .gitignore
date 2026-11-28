@@ -1,5 +1,9 @@
+.vscode/settings.json
+
 .pnpm-store/
 .direnv/
+
+out.txt
 
 /target
 **/server/*
