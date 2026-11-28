@@ -547,17 +547,10 @@ export class ServerConsoleState {
 		}
 	}
 
+	// TODO: deprecate this
 	public async loadTopmostButtons() {
-		// In legacy app this reads from settings API; fallback defaults.
-		this.addConsoleEntry({
-			type: 'output', text: 'Loaded topmost buttons',
-			count: 0
-		});
 	}
 }
-// scrollHeight.subscribe((value) => {
-// 	console.log('scrollHeight changed:', value);
-// });
 
 export const serverConsole = new ServerConsoleState();
 export let scrollHeight = writable([0, 0]);
