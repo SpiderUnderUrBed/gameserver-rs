@@ -4377,7 +4377,7 @@ mod tests {
     async fn create_app_state_for_tests()
     -> Result<AppState, Box<dyn std::error::Error + Send + Sync>> {
         let conn = first_connection().await?;
-        let database = database::Database::new(Some(conn));
+        let database = Database::new(Some(conn));
 
         let database_conn_result = database.ensure_database_conn().await;
 
@@ -4410,9 +4410,9 @@ mod tests {
 
         // sets the client to be none by default unless this is ran the stanard way which will be ran with the appropriate feature-flag
         // which will set the k8s client
-        let mut client: Clients = Clients::None;
+        let mut client: OrchestratorClients = OrchestratorClients::None;
         if enable_k8s_client && K8S_WORKS {
-            client = Clients::K8sLocal(K8sLocalClient {
+            client = OrchestratorClients::K8sLocal(K8sLocalClient {
                 k8s_client: Client::try_default().await?,
                 docker_info: String::new(),
             });
@@ -4422,7 +4422,7 @@ mod tests {
         if let Ok(db_nodes) = database.fetch_all_nodes().await {
             nodes = db_nodes
                 .into_iter()
-                .map(|node| (node.nodename, NodeWithConn {
+                .map(|node| (node.nodename.clone(), NodeWithConn {
                     name: node.nodename,
                     nodetype: node.nodetype,
                     ip: node.ip,
@@ -4448,10 +4448,6 @@ mod tests {
             }
         }
 
-        let current_server = None;
-        // if !(database.get_settings().await?.current_server.into_server() == Server::default()) {
-        //     current_server = Some(database.get_settings().await?.current_server.into_server())
-        // }
 
         let (fs_sender_tx, fs_sender_rx) = flume::unbounded();
         let filesystem =
@@ -4492,12 +4488,12 @@ mod tests {
     */
     mod shared {
         use super::*;
-        use crate::database::{Database, Element};
+        use crate::database::{database::Database, databasespec::Element};
 
         async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>>
         {
             let conn = first_connection().await?;
-            let database: Database = database::Database::fix_connection(Some(conn)).await;
+            let database: Database = Database::fix_connection(Some(conn)).await;
             database
                 .ensure_database_conn()
                 .await
@@ -4592,7 +4588,7 @@ mod tests {
 
                 let password_hash = bcrypt::hash("test".to_string(), bcrypt::DEFAULT_COST).expect("Error creating password hash");
 
-                let user_a = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
+                let user_a = User { username: "A".to_string(), password_hash: Some(password_hash.clone()), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
                 let user_b = User { username: "A".to_string(), password_hash: Some(password_hash), user_perms: vec![], user_type: UserType::Regular, settings: UserSettings::default(), timestamps: UserTimestamps::default() };
 
                 let _ = database.create_user_in_db(user_a).await;
@@ -4644,12 +4640,12 @@ mod tests {
     #[cfg(any(feature = "full-stack"))]
     mod k8s {
         use super::*;
-        use crate::database::Database;
+        use crate::database::database::Database;
 
         async fn create_db_for_tests() -> Result<Database, Box<dyn std::error::Error + Send + Sync>>
         {
             let conn = first_connection().await?;
-            let database: Database = database::Database::fix_connection(Some(conn)).await;
+            let database: Database = Database::fix_connection(Some(conn)).await;
             database
                 .ensure_database_conn()
                 .await
