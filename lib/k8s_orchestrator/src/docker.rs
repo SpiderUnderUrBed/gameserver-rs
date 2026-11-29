@@ -43,7 +43,7 @@ impl std::error::Error for DockerBuildError {}
 pub async fn build_docker_image() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let docker =
         Docker::connect_with_unix("/var/run/docker.sock", 120, bollard::API_DEFAULT_VERSION)?;
-    let context_path = Path::new("gameserver");
+    let context_path = Path::new(".");
     let mut archive = Vec::new();
     {
         let mut tar = Builder::new(&mut archive);

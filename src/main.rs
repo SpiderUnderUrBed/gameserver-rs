@@ -1299,9 +1299,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         unbuilt_img_was_the_issue = true;
                         let deployment = if std::env::var("TESTING").is_ok() {
                             println!("Using dev deployment");
-                            "deployment-dev.yaml"
+                            "gameserver/deployment-dev.yaml"
                         } else {
-                            "deployment.yaml"
+                            "gameserver/deployment.yaml"
                         };
 
                         let request = BuildDeploymentRequest {
@@ -1349,7 +1349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         unbuilt_img_was_the_issue = true;
                         let deployment = if std::env::var("TESTING").is_ok() {
                             println!("Using dev deployment");
-                            "deployment-dev.yaml"
+                            "gameserver/deployment-dev.yaml"
                         } else {
                             "deployment.yaml"
                         };
