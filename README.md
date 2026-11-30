@@ -30,7 +30,7 @@ $ git clone https://github.com/SpiderUnderUrBed/gameserver-rs.git
 $ cd gameserver-rs
 $ git submodule update --init --recursive
 $ docker build . -t "localhost:5000/rust-k8s:latest"
-$ docker build gameserver/. -t "localhost:5000/gameserver:latest"
+$ docker build . -t "localhost:5000/gameserver:latest" -f gameserver/Dockerfile
 $ docker push localhost:5000/rust-k8s:latest
 $ docker push localhost:5000/gameserver:latest
 $ kubectl apply -f deployment.yaml
