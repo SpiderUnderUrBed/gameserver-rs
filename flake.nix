@@ -77,7 +77,7 @@
             (builtins.head (builtins.filter (x: x.name == "chromium")
               (builtins.fromJSON (builtins.readFile "${pkgs.playwright-driver}/browsers.json")).browsers
             )).revision
-          }/chrome-linux/chrome"
+          }/chrome-linux64/chrome"
           export TMPDIR=/var/tmp
 
           export ENABLE_ADMIN_USER="true"
