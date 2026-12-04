@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import { fileBrowserStore } from '../src/lib/stores/fileBrowserStore.svelte'
+import { userStore } from '../src/lib/stores/usersStore.svelte'
 // import { sum } from './sum.js'
 
 // export function sum(a: number, b: number) {
@@ -10,11 +11,17 @@ import { fileBrowserStore } from '../src/lib/stores/fileBrowserStore.svelte'
 //   expect(sum(1, 2)).toBe(3)
 // })
 
-await fetch('/api/signin', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-  body: new URLSearchParams({ user: 'testing', password: 'test' }),
-  credentials: 'include',
+// await fetch('/api/signin', {
+//   method: 'POST',
+//   headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+//   body: new URLSearchParams({ user: 'testing', password: 'test' }),
+//   credentials: 'include',
+// })
+
+test('fetches the users', async () => {
+  console.log(await userStore.fetchUsers());
+  
+  // expect(userStore.)
 })
 
 test('fetches files into the store', async () => {

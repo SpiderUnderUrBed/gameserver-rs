@@ -356,7 +356,7 @@ pub(crate) async fn try_initial_connection(
         }
         tokio::time::sleep(Duration::from_secs(conn_timeout)).await;
     }
-    Err(anyhow!("err"))
+    Err(anyhow!("Error on initial connection after"))
 }
 
 
