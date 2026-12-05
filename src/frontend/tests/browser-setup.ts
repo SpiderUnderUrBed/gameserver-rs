@@ -1,5 +1,7 @@
 import { beforeEach, inject } from 'vitest'
 
 beforeEach(() => {
-  localStorage.setItem('gameserver_session', inject('authCookie'))
+  for (const c of inject('authCookie').split('; ')) {
+    document.cookie = `${c}; path=/`
+  }
 })

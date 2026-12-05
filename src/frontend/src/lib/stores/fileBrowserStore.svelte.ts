@@ -28,9 +28,7 @@ export class FileBrowserStore {
 			})
 			.json<any>();
 
-		console.log(response);
 		const data = await this.processResponse(response);
-		console.log(data);
 		return data;
 	}
 	public async fetchFiles(path: string = this.path): Promise<void>{
