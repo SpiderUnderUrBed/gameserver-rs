@@ -12,6 +12,7 @@ tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = "0.7.19"
 typetag = "0.2.23"
+zip = "9.9.0"
 
 [features]
 default = []

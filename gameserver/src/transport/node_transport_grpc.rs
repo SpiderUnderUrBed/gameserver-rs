@@ -5,6 +5,7 @@ use general_networked_filesystem::core::DirectoryResponse;
 use general_networked_filesystem::core::FileOperations;
 use general_networked_filesystem::core::FileRequestExecutable;
 use general_networked_filesystem::core::SizeResponse;
+use general_networked_filesystem::core::SrcAndDest;
 use std::fs::OpenOptions;
 use std::fs::File;
 use std::io::BufReader;
@@ -19,6 +20,10 @@ use crate::connect_server_handler;
 use crate::create_server_handler;
 use crate::start_server_handler;
 use crate::SimpleMessage;
+use crate::transport::node_transport::proto::CpResponse;
+use crate::transport::node_transport::proto::MvResponse;
+use crate::transport::node_transport::proto::UnzipResponse;
+use crate::transport::node_transport::proto::ZipResponse;
 use crate::transport::node_transport::proto::filesystem_manage_server::FilesystemManageServer;
 use crate::transport::node_transport::proto::node_manage_server::NodeManageServer;
 use crate::transport::node_transport::proto::CanonicalizeResponse;
@@ -494,6 +499,78 @@ impl FilesystemManage for Connection {
         });
         Ok(tonic::Response::new(ReceiverStream::new(rx)))
     }
+    async fn mv(
+        &self,
+        request: tonic::Request<proto::SrcAndDest>,
+    ) -> std::result::Result<tonic::Response<proto::MvResponse>, tonic::Status> {
+        let inner_request = request.into_inner();
+        let fs_request =
+            general_networked_filesystem::core::MvRequest {
+                common: SrcAndDest {
+                    src: inner_request.src.clone(),
+                    dest: inner_request.dest.clone()
+                }
+            };
+        let resp = fs_request
+            .execute()
+            .map_err(|e| tonic::Status::internal("Error executing file request"))?;
+
+        Ok(tonic::Response::new(MvResponse {}))
+    }
+    async fn cp(
+        &self,
+        request: tonic::Request<proto::SrcAndDest>,
+    ) -> std::result::Result<tonic::Response<proto::CpResponse>, tonic::Status> {
+        let inner_request = request.into_inner();
+        let fs_request =
+            general_networked_filesystem::core::CpRequest {
+                common: SrcAndDest {
+                    src: inner_request.src.clone(),
+                    dest: inner_request.dest.clone()
+                }
+            };
+        let resp = fs_request
+            .execute()
+            .map_err(|e| tonic::Status::internal("Error executing file request"))?;
+
+        Ok(tonic::Response::new(CpResponse {}))
+    }
+    async fn unzip(
+        &self,
+        request: tonic::Request<proto::SrcAndDest>,
+    ) -> std::result::Result<tonic::Response<proto::UnzipResponse>, tonic::Status> {
+        let inner_request = request.into_inner();
+        let fs_request =
+            general_networked_filesystem::core::UnzipRequest {
+                common: SrcAndDest {
+                    src: inner_request.src.clone(),
+                    dest: inner_request.dest.clone()
+                }
+            };
+        let resp = fs_request
+            .execute()
+            .map_err(|e| tonic::Status::internal("Error executing file request"))?;
+
+        Ok(tonic::Response::new(UnzipResponse {}))
+    }
+    async fn zip(
+        &self,
+        request: tonic::Request<proto::SrcAndDest>,
+    ) -> std::result::Result<tonic::Response<proto::ZipResponse>, tonic::Status> {
+        let inner_request = request.into_inner();
+        let fs_request =
+            general_networked_filesystem::core::ZipRequest {
+                common: SrcAndDest {
+                    src: inner_request.src.clone(),
+                    dest: inner_request.dest.clone()
+                }
+            };
+        let resp = fs_request
+            .execute()
+            .map_err(|e| tonic::Status::internal("Error executing file request"))?;
+
+        Ok(tonic::Response::new(ZipResponse {}))
+    }
 }
 
 impl Into<crate::MetadataTypes> for proto::MetadataTypes {
@@ -646,6 +723,7 @@ impl IntoTonicResponse<proto::SizeResponse> for SizeResponse {
         tonic::Response::new(proto::SizeResponse { size: self.size })
     }
 }
+
 
 pub struct ConnectionHandler {
     // current_request: Option<String>,

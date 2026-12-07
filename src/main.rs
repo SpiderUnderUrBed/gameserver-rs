@@ -14,8 +14,14 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 
 use crate::docker::BuildImageRequest;
+use crate::frontend_types::BasicFrontendUser;
+use crate::frontend_types::FrontendButtonsListResponse;
 use crate::frontend_types::FrontendConsoleInfoResponse;
+use crate::frontend_types::FrontendNodeListResponse;
+use crate::frontend_types::FrontendServerListResponse;
+use crate::frontend_types::FrontendSrcAndDest;
 use crate::frontend_types::FrontendUserCreateRequest;
+use crate::frontend_types::FrontendUserListResponse;
 use crate::frontend_types::FrontendUserResponse;
 use crate::frontend_types::FullFrontendUserResponse;
 use crate::frontend_types::{FrontendChangeNodeRequest, FrontendNodeCreateRequest};
@@ -25,6 +31,7 @@ use crate::http::HeaderMap;
 use crate::kubernetes::{BuildDeploymentRequest, ListNodeInfoRequest};
 use crate::middleware::from_fn;
 use crate::orchestrator::kubernetes::{GetK8sTypeRequest, VerifyIsK8sGameserverRequest};
+use crate::transport::node_transport_spec::FileOperation;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -388,11 +395,6 @@ struct Statistics {
     core_data: Vec<f32>,
     metadata: String,
 }
-// a list for things like nodes, capabilities, etc
-#[derive(Debug, Serialize, Deserialize)]
-pub struct List {
-    list: ApiCalls,
-}
 
 // May be redundant, but this is a struct for incoming messages
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -417,12 +419,12 @@ struct IncomingMessageWithValue {
     authcode: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct SrcAndDest {
-    src: ApiCalls,
-    dest: ApiCalls,
-    metadata: String,
-}
+// #[derive(Debug, Deserialize, Serialize, Clone)]
+// struct SrcAndDest {
+//     src: ApiCalls,
+//     dest: ApiCalls,
+//     metadata: String,
+// }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct OidcAdditionalClaims {
@@ -434,36 +436,6 @@ struct OidcAdditionalClaims {
 impl axum_oidc::openidconnect::AdditionalClaims for OidcAdditionalClaims {}
 impl axum_oidc::AdditionalClaims for OidcAdditionalClaims {}
 
-// Some common api calls which is just what might get exchanged between the frontend and backend via api
-// this is needed rather than a bunch of structs or however else I might do it because in some cases I might not know what api call to expect
-// as it would be determined by a 'kind' flag provided by serde, and the content, be it a array or struct, be nested in json (which provides new hurdles for how to process
-// data as I cant EXPECT JSON in there)
-// TODO: phase out, this works on the outdated model where i send everything in one route which is automatically proxied
-// to the node, but this should not always be the case, atleast this was the primary use
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(tag = "kind", content = "data")]
-enum ApiCalls {
-    None,
-    Capabilities(Vec<String>),
-    NodeDataList(Vec<Node>),
-    //NodeList(Vec<String>),
-    IntergrationsDataList(Vec<Intergration>),
-    UserData(LoginData),
-    UserDataList(Vec<User>),
-    ServerDataList(Vec<Server>),
-    ButtonDataList(Vec<Button>),
-    IncomingMessage(IncomingMessage),
-    IncomingMessageWithMetadata(IncomingMessageWithMetadata),
-    // FileDataList(Vec<FsItem>),
-    Node(Node),
-    //FileOperations(FileOperations), // FileMoveOperation(String),
-    // FileCopyOperation(String),
-    // FileZipOperation(String),
-    // FileUnzipOperation(String),
-    // FileDownloadOperation(String),
-    // FileDownloadAllOperation(String),
-    // FileUploadAllOperation(String),
-}
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub enum CommonStatus {
@@ -1109,7 +1081,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/users", get(users))
         .route("/api/ws", get(ws_handler))
         .route("/api/download/{*wildcard}", get(stream_file_download))
-        .route("/api/fileoperations", post(file_operations))
+        .route("/api/operations/{*wildcard}", post(file_operations))
         .route("/api/statistics", get(statistics))
         .route("/api/getsettings", get(get_settings))
         .route("/api/awaitstatus/{*wildcard}", get(ongoing_server_status))
@@ -1511,8 +1483,10 @@ async fn file_operations(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<SrcAndDest>,
+    axum::extract::Path(operation): axum::extract::Path<String>,
+    Json(request): Json<FrontendSrcAndDest>,
 ) -> StatusCode {
+
     let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
@@ -1520,14 +1494,22 @@ async fn file_operations(
         return StatusCode::UNAUTHORIZED;
     }
 
-    let request_bytes = serde_json::to_vec(&request).unwrap_or_default();
+    let operation_request = match operation.as_str() {
+        "mv" => FileOperation::Mv { common: request.common },
+        "cp" => FileOperation::Cp { common: request.common },
+        "zip" => FileOperation::Zip { common: request.common },
+        "unzip" => FileOperation::Unzip { common: request.common },
+        _ => return StatusCode::UNPROCESSABLE_ENTITY,
+    };
 
-    // if let Some(tx) = &state.internal_tx {
-    //     let _ = tx.send(request_bytes);
-    // }
+    if let Err(_) = operation_request.node_transport(&state).await {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
 
     StatusCode::CREATED
 }
+
+
 
 #[axum::debug_handler]
 async fn upload(
@@ -1739,7 +1721,7 @@ async fn migrate(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<SrcAndDest>,
+    Json(request): Json<FrontendSrcAndDest>,
 ) -> impl IntoResponse {
     let state = arc_state.load();
 
@@ -1749,7 +1731,7 @@ async fn migrate(
         //return "unauthorized";
     }
 
-    let migrate_request = MigrateRequest { common: request };
+    let migrate_request = MigrateRequest { common: request.common };
     let _ = migrate_request.node_transport(&state).await;
 
     StatusCode::OK.into_response()
@@ -1861,8 +1843,8 @@ async fn get_buttons(
         }
         Err(err) => eprintln!("Error fetching DB buttons: {}", err),
     }
-    Ok(Json(List {
-        list: ApiCalls::ButtonDataList(button_list),
+    Ok(Json(FrontendButtonsListResponse {
+        list: button_list,
     }))
 }
 
@@ -3147,13 +3129,18 @@ async fn get_integrations(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
 
     match result {
-        Ok(intergrations) => Ok((
-            StatusCode::OK,
-            Json(List {
-                list: ApiCalls::IntergrationsDataList(intergrations),
-            }),
-        )
-            .into_response()),
+        Ok(intergrations) => {
+            Ok(
+                StatusCode::OK.into_response(),
+                // (
+                //     StatusCode::OK,
+                //     Json(List {
+                //         list: ApiCalls::IntergrationsDataList(intergrations),
+                //         }),
+                // )
+                // .into_response()
+            )
+        },
 
         Err(status) => Ok(status.into_response()),
     }
@@ -3710,10 +3697,13 @@ async fn users(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // TODO: use FullFrontendUserResponse 
-    Ok(Json(List {
-        list: ApiCalls::UserDataList(users),
-    }))
+    Ok(Json(FrontendUserListResponse {
+        list: users.iter().map(|u| BasicFrontendUser {
+            user: u.username.clone(),
+            user_perms: u.user_perms.clone(),
+            user_type: u.user_type.clone(),
+        }).collect()
+    }).into_response())
 }
 
 // Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
@@ -3839,8 +3829,8 @@ async fn get_nodes(
         })
         .collect();
 
-    Ok(Json(List {
-        list: ApiCalls::NodeDataList(regular_node_list),
+    Ok(Json(FrontendNodeListResponse {
+        list: regular_node_list,
     }))
 }
 
@@ -3848,15 +3838,15 @@ async fn get_servers(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-) -> Result<Json<List>, StatusCode> {
+) -> Result<Json<FrontendServerListResponse>, StatusCode> {
     let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let result = match state.database.fetch_all_servers().await {
-        Ok(servers) => Ok(Json(List {
-            list: ApiCalls::ServerDataList(servers),
+        Ok(servers) => Ok(Json(FrontendServerListResponse {
+            list: servers,
         })),
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };

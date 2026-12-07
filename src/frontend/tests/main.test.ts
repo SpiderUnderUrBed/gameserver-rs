@@ -1,6 +1,6 @@
 import { expect, test, beforeEach, describe, it } from 'vitest'
 import { fileBrowserStore } from '../src/lib/stores/fileBrowserStore.svelte'
-import { userStore } from '../src/lib/stores/usersStore.svelte'
+import { UserSchema, userStore } from '../src/lib/stores/usersStore.svelte'
 import { shouldNotifyOnce } from '../src/lib/utils/sessionNotification';
 
 import * as v from 'valibot'
@@ -22,16 +22,7 @@ describe('userStore', async () => {
     expect(userStore.users.length).greaterThanOrEqual(1);
     expect(userStore.users).toEqual(expect.arrayContaining([
       expect.schemaMatching(
-        v.object({
-          username: v.string(),
-          user_perms: v.array(
-            v.object({
-              perm: v.string(),
-              scope: v.string()
-            })
-          ),
-          user_type: v.string()
-        })
+        UserSchema
     )]));
   });
 })

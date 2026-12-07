@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{AppState, MetadataTypes, SrcAndDest, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
+use crate::{AppState, MetadataTypes, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
 use crate::Filters;
 pub struct ServernameRequest {
     pub ip: String,
@@ -28,8 +28,37 @@ pub struct ConnectServerRequest {
 pub struct StopServerRequest {
     // metadata: MetadataTypes
 }
+
+#[derive(Deserialize, Serialize)]
 pub struct CapabilitiesRequest {
     pub capabilities: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SrcAndDest {
+    pub(crate) src: String,
+    pub(crate) dest: String, 
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase")]
+pub enum FileOperation {
+    Mv {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Cp {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Zip {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Unzip {
+        #[serde(flatten)]
+        common: SrcAndDest
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -37,6 +66,14 @@ pub struct MigrateRequest {
     #[serde(flatten)]
     pub common: SrcAndDest,
 }
+
+#[derive(Serialize, Deserialize)]
+pub struct OperationRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest,
+}
+
+
 
 pub struct SetServerRequest {
     pub(crate) metadata: MetadataTypes,
