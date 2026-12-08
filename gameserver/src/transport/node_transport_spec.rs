@@ -222,3 +222,38 @@ impl Default for StartServerRequest {
         }
     }
 }
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FileOperationRequest {
+    pub src: String,
+    pub dest: String,
+    pub operation: String
+}
+
+#[flatten_safe(tag_key = "operation", tag_value = "mv")]
+#[derive(Serialize, Clone)]
+pub struct MvRequest {
+    #[flatten]
+    pub(crate) common: FileOperationRequest
+}
+
+#[flatten_safe(tag_key = "operation", tag_value = "cp")]
+#[derive(Serialize, Clone)]
+pub struct CpRequest {
+    #[flatten]
+    pub(crate) common: FileOperationRequest
+}
+
+#[flatten_safe(tag_key = "operation", tag_value = "zip")]
+#[derive(Serialize, Clone)]
+pub struct ZipRequest {
+    #[flatten]
+    pub(crate) common: FileOperationRequest
+}
+
+#[flatten_safe(tag_key = "operation", tag_value = "unzip")]
+#[derive(Serialize, Clone)]
+pub struct UnzipRequest {
+    #[flatten]
+    pub(crate) common: FileOperationRequest
+}

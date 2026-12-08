@@ -1,13 +1,12 @@
-use std::{error::Error, sync::{Arc, mpsc}};
+use std::{error::Error, sync::{Arc}};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{AppState, MetadataTypes, SrcAndDest, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
+use crate::{AppState, MetadataTypes, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
 use crate::Filters;
-use tokio::sync::{Notify, RwLock, broadcast};
 pub struct ServernameRequest {
     pub ip: String,
 }
@@ -29,8 +28,37 @@ pub struct ConnectServerRequest {
 pub struct StopServerRequest {
     // metadata: MetadataTypes
 }
+
+#[derive(Deserialize, Serialize)]
 pub struct CapabilitiesRequest {
     pub capabilities: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SrcAndDest {
+    pub(crate) src: String,
+    pub(crate) dest: String, 
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "lowercase")]
+pub enum FileOperation {
+    Mv {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Cp {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Zip {
+        #[serde(flatten)]
+        common: SrcAndDest
+    },
+    Unzip {
+        #[serde(flatten)]
+        common: SrcAndDest
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +66,14 @@ pub struct MigrateRequest {
     #[serde(flatten)]
     pub common: SrcAndDest,
 }
+
+#[derive(Serialize, Deserialize)]
+pub struct OperationRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest,
+}
+
+
 
 pub struct SetServerRequest {
     pub(crate) metadata: MetadataTypes,
@@ -68,7 +104,6 @@ pub enum StateActionType {
 }
 
 pub struct ServerStateRequest {
-    // pub(crate) state_action: StateActionType
     pub timeout: bool
 }
 
@@ -81,15 +116,6 @@ pub struct FileUploadRequest {
     pub(crate) file: general_networked_filesystem::wrapper::FileRequest,
 }
 
-// impl FileUploadRequest {
-//     pub fn new(stream: impl Into<RemoteFile>) -> Self {
-//         Self { stream: stream.into() }
-//     }
-// }
-
-// pub struct FileUploadRequest {
-//     pub(crate) stream: flume::Receiver<Vec<u8>>
-// }
 
 pub struct FileDownloadRequest {
     pub(crate) file: general_networked_filesystem::wrapper::FileRequest,

@@ -122,6 +122,8 @@ spec:
               value: "true"
             - name: ENABLE_ADMIN_USER
               value: "true"
+            - name: LOCALURL
+              value: "0.0.0.0:8081"
             - name: ADMIN_USER
               value: testing
             - name: ADMIN_PASSWORD

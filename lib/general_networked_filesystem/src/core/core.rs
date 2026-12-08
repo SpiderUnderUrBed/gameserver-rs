@@ -1,8 +1,10 @@
 use std::any::Any;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs;
 use std::path::Path;
 use std::process::Output;
+use std::sync::Arc;
 pub use networked_filesystem::*;
 use serde::Deserialize;
 use serde::Serialize;
@@ -57,13 +59,31 @@ pub struct LocalCache {
     current_directory: Vec<FsItem>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct SrcAndDest {
+    pub src: String,
+    pub dest: String
+}
 
-#[derive(Clone)]
+
+#[derive(Clone, Debug)]
 pub enum FileOperationResult {
     InvalidOperation,
     NoPath,
-    // Any(Box<dyn Error + Send + Sync>)
+    Any(Arc<dyn Error + Send + Sync>)
 }
+impl Display for FileOperationResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileOperationResult::InvalidOperation => f.write_str("invalid operation"),
+            FileOperationResult::NoPath => f.write_str("no path"),
+            FileOperationResult::Any(error) => write!(f, "{}", error),
+                    }
+    }
+}
+
+
+impl Error for FileOperationResult {}
 
 pub trait FileRequestExecutable: Send + Sync {
     type Output;
@@ -259,6 +279,183 @@ impl FileRequestExecutable for SizeRequest {
             size: metadata.len()
         };
         Ok(response)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct MvRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest
+}
+impl FileRequestExecutable for MvRequest {
+    type Output = ();
+
+    fn execute(&self) -> Result<(), FileOperationResult> {
+        match std::fs::rename(self.common.src.clone(), self.common.dest.clone()){
+            Ok(_) => Ok(()),
+            Err(e) => Err(FileOperationResult::Any(Arc::from(e)))
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct CpRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest
+}
+impl FileRequestExecutable for CpRequest {
+    type Output = ();
+
+    fn execute(&self) -> Result<(), FileOperationResult> {
+        match std::fs::copy(self.common.src.clone(), self.common.dest.clone()){
+            Ok(_) => Ok(()),
+            Err(e) => Err(FileOperationResult::Any(Arc::from(e)))
+        }
+    }
+}
+
+
+#[derive(Deserialize, Serialize)]
+pub struct ZipRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest
+}
+impl FileRequestExecutable for ZipRequest {
+    type Output = ();
+
+    fn execute(&self) -> Result<(), FileOperationResult> {
+        let dest_path = Path::new(&self.common.dest);
+        let src_path = Path::new(&self.common.src);
+
+        let final_dest = if dest_path.exists() && dest_path.is_dir() {
+            if let Some(filename) = src_path.file_name() {
+                dest_path.join(filename)
+            } else {
+                dest_path.to_path_buf()
+            }
+        } else {
+            dest_path.to_path_buf()
+        };
+
+        let file = std::fs::File::create(&final_dest)
+            .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+        let mut zip = zip::ZipWriter::new(file);
+
+        let options = zip::write::SimpleFileOptions::default();
+
+        if src_path.is_dir() {
+            let dir_name = src_path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| FileOperationResult::Any(Arc::new(
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid directory name")
+                )))?;
+
+            fn zip_directory(zip: &mut zip::ZipWriter<std::fs::File>, path: &Path, prefix: &str, options: zip::write::SimpleFileOptions) -> std::io::Result<()> {
+                for entry in std::fs::read_dir(path)? {
+                    let entry = entry?;
+                    let entry_path = entry.path();
+                    let name = entry_path.file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid filename"))?;
+                    let zip_path = format!("{}/{}", prefix, name);
+
+                    if entry_path.is_dir() {
+                        zip.add_directory(&zip_path, options)?;
+                        zip_directory(zip, &entry_path, &zip_path, options)?;
+                    } else {
+                        zip.start_file(&zip_path, options)?;
+                        let mut f = std::fs::File::open(&entry_path)?;
+                        std::io::copy(&mut f, zip)?;
+                    }
+                }
+                Ok(())
+            }
+            zip.add_directory(dir_name, options)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+            zip_directory(&mut zip, &src_path, dir_name, options)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+        } else {
+            let filename = src_path.file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| FileOperationResult::Any(Arc::new(
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid filename")
+                )))?;
+            
+            zip.start_file(filename, options)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+            let mut src_file = std::fs::File::open(&src_path)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+            std::io::copy(&mut src_file, &mut zip)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+        }
+        
+        zip.finish()
+            .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct UnzipRequest {
+    #[serde(flatten)]
+    pub common: SrcAndDest
+}
+impl FileRequestExecutable for UnzipRequest {
+    type Output = ();
+
+    fn execute(&self) -> Result<(), FileOperationResult> {
+        let dest_path = Path::new(&self.common.dest);
+        let src_path = Path::new(&self.common.src);
+
+        if !src_path.exists(){
+            return Err(FileOperationResult::Any(Arc::new(
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "Source zip file not found")
+            )));
+        } 
+
+        let file = std::fs::File::open(&src_path)
+             .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+        
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+        if !(dest_path.exists() && dest_path.is_dir()){
+            std::fs::create_dir_all(&dest_path)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+        }
+
+        for i in 0..archive.len(){
+            let mut file = archive.by_index(i)
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+            let filename = file.name()
+                .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+
+
+            let out_path = dest_path.join(Path::new(&filename.to_string()));
+
+            if file.is_dir() {
+                std::fs::create_dir_all(&out_path)
+                    .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+            } else {
+                if let Some(p) = out_path.parent() {
+                    if !p.exists() {
+                        std::fs::create_dir_all(p)
+                            .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+                    }
+                }
+                let mut outfile = std::fs::File::create(&out_path)
+                    .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+                
+                std::io::copy(&mut file, &mut outfile)
+                    .map_err(|e| FileOperationResult::Any(Arc::new(e)))?;
+            }
+        }
+
+        Ok(())
     }
 }
 

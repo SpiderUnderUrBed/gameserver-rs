@@ -1,16 +1,25 @@
 import { httpClient } from '../utils/http';
 import type { Filters } from './settingsStore.svelte';
 
+import * as v from 'valibot'
+
 export interface UserPerm {
 	perm: string,
 	scope: string
 }
 
-export interface User {
-	username: string;
-	user_perms: UserPerm[];
-	user_type: string;
-}
+export const UserSchema = v.object({
+	username: v.string(),
+	user_perms: v.array(
+	v.object({
+		perm: v.string(),
+		scope: v.string()
+	})
+	),
+	user_type: v.string()
+});
+
+interface User extends v.InferOutput<typeof UserSchema> {}
 
 export interface FullUser extends User {
 	settings: UserSettings;
@@ -52,8 +61,8 @@ export class UserStore {
 		try {
 			const response = await httpClient
 				.get('/api/users')
-				.json<{ list: { kind: string; data: User[] } }>();
-			this.users = response.list.data;
+				.json<{ list: User[] }>();
+			this.users = response.list;
 		} catch (err) {
 			this.error = 'Failed to fetch users';
 			console.error(err);

@@ -1,7 +1,7 @@
 use crate::transport::node_transport::proto::{DownloadRequest, FileChunk};
-use crate::transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StopServerRequest, StreamTransportable};
+use crate::transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StopServerRequest, StreamTransportable};
 use crate::transport::node_transport_spec::RemoteFile;
-use crate::{ApiCalls as ToplevelApiCalls, AuthTcpMessage, IncomingMessage, List, NodeWithConn, StreamResult, UserClient};
+use crate::{AuthTcpMessage, IncomingMessage, NodeWithConn, StreamResult, UserClient};
 use crate::{
     AppState, MessagePayload, MessagePayloadWithMetadata, MetadataTypes, SimpleMessage,
     ServerStatus
@@ -717,6 +717,7 @@ impl NodeTransportable for FilterRequest {
 }
 
 
+// TODO: consider if this is nessesary or to do a broader health check like maybe as a dedicated function? or rename this
 impl NodeTransportable for Ping {
     type Output = ();
     async fn node_transport(
@@ -1033,3 +1034,69 @@ impl Into<proto::MetadataTypes> for MetadataTypes {
 }
 
 
+impl NodeTransportable for FileOperation {
+    type Output = ();
+    async fn node_transport(
+        &self,
+        state: &AppState,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
+            return Err("No connection working".into());
+        };
+        let Some(mut clients) = connection_handler.clients.as_ref().clone() else {
+            return Err("no clients".into())
+        };
+
+        match self {
+            FileOperation::Mv { common } => {
+                let src_and_dest_request = proto::SrcAndDest { 
+                    src: common.src.clone(), 
+                    dest: common.dest.clone()
+                };
+
+                let _ = clients
+                    .filesystem_client
+                    .mv(src_and_dest_request)
+                    .await?;
+            },
+            FileOperation::Cp { common } => {
+                let src_and_dest_request = proto::SrcAndDest { 
+                    src: common.src.clone(), 
+                    dest: common.dest.clone()
+                };
+
+                let _ = clients
+                    .filesystem_client
+                    .cp(src_and_dest_request)
+                    .await?;
+            },
+            FileOperation::Zip { common } => {
+                let src_and_dest_request = proto::SrcAndDest { 
+                    src: common.src.clone(), 
+                    dest: common.dest.clone()
+                };
+
+                let _ = clients
+                    .filesystem_client
+                    .zip(src_and_dest_request)
+                    .await?;
+            },
+            FileOperation::Unzip { common } => {
+                let src_and_dest_request = proto::SrcAndDest { 
+                    src: common.src.clone(), 
+                    dest: common.dest.clone()
+                };
+
+                let _ = clients
+                    .filesystem_client
+                    .unzip(src_and_dest_request)
+                    .await?;
+            },
+        }
+        Ok(())
+    }
+}

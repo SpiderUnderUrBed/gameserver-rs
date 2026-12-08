@@ -3,15 +3,12 @@ use chrono::Local;
 use dashmap::DashMap;
 use futures::stream::unfold;
 use futures::Stream;
-use futures::StreamExt;
-#[cfg(not(feature = "grpc_experimental"))]
-use general_networked_filesystem::core::FileOperations;
-use general_networked_filesystem::wrapper::Direction;
-use general_networked_filesystem::wrapper::FileSystemHandler;
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::process::Child;
+use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use std::convert::TryFrom;
@@ -25,23 +22,12 @@ use tokio::fs;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{ChildStdin, Command as TokioCommand};
-use tokio::sync::RwLock;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{Mutex};
 use tokio::time::sleep;
 use tokio::time::Duration;
 
 use crate::databasespec::Filters;
 use crate::databasespec::ServerMetadata;
-// use crate::filesystem::cleanup_end_file_markers;
-// use crate::filesystem::execute_file_operation;
-// use crate::filesystem::get_files_content;
-// use crate::filesystem::get_metadata;
-// use crate::filesystem::list_directory;
-// use crate::filesystem::list_directory_with_range;
-// use crate::filesystem::send_folder_over_broadcast;
-// use crate::filesystem::BasicPath;
-// use crate::filesystem::FileChunk;
-// use crate::filesystem::FileOperations;
 use crate::providers::{Custom, Platforms, Provider, ProviderConfig, ProviderDbList, ProviderGame};
 use crate::transport::node_transport::spawn_conn_background_tasks;
 use crate::transport::node_transport::ClientManager;
@@ -69,10 +55,25 @@ use std::net::SocketAddr;
 use tokio::sync::broadcast;
 
 #[cfg(not(feature = "grpc_experimental"))]
+use general_networked_filesystem::core::Direction;
+
+#[cfg(not(feature = "grpc_experimental"))]
+use general_networked_filesystem::core::FileOperations;
+
+#[cfg(not(feature = "grpc_experimental"))]
+use general_networked_filesystem::wrapper::FileSystemHandler;
+
+#[cfg(not(feature = "grpc_experimental"))]
+use tokio::sync::RwLock;
+
+#[cfg(not(feature = "grpc_experimental"))]
 use crate::transport::node_transport::RequestByteExecutable;
 
 #[cfg(not(feature = "grpc_experimental"))]
 use crate::transport::node_transport::RequestStreamExecutable;
+
+#[cfg(not(feature = "grpc_experimental"))]
+use futures::StreamExt;
 
 // I use the same code as in the main server
 // with a few diffrences in stuff like filesystem
@@ -84,8 +85,6 @@ mod transport;
 use database::databasespec::ServerIndex;
 use database::database::{load_db, save_db, DbConn};
 use database::databasespec;
-
-// use jsondatabase::{load_db, save_db};
 
 // Server directory as in the one at the root of this project (../server)
 // all server files are sandboxed in there including nested server directories
@@ -716,7 +715,7 @@ async fn run_command_live_output(
 ) -> Result<(), ProcessErrors>{
     match spawn_command_live_output(state, cmd, sandbox, location, provider, name, label, arc_senders, status.clone()).await {
         Ok(handle) => {
-            wait_for_command_live_output_end(
+            let _ = wait_for_command_live_output_end(
                 timeout,
                 status,
                 handle
@@ -738,8 +737,6 @@ pub struct FsMetadata {
 }
 
 pub struct ServerProcesses {
-    // cmd_rx: Mutex<Option<mpsc::Receiver<String>>>,
-    // cmd_tx: Mutex<Option<Arc<mpsc::Sender<String>>>>,
     proxy_tx: Arc<DashMap<String, mpsc::UnboundedSender<String>>>,
     stdin_ref: Arc<Mutex<Option<ChildStdin>>>,
     active: Arc<AtomicBool>,
@@ -766,14 +763,6 @@ pub struct AppState {
     db: Arc<Mutex<databasespec::Database>>,
     #[allow(unused)]
     db_conn: Arc<Mutex<Option<DbConn>>>,
-}
-
-// Will remove this, this was kept because at a time there was a issue with the channels reciving messages they sent, so
-// i made it ignore messages still in the wrapped, but this is no longer needed
-// TODO: remove this
-#[derive(serde::Serialize, serde::Deserialize)]
-struct OneTimeWrapper {
-    data: Value,
 }
 
 #[derive(Deserialize, Serialize)]

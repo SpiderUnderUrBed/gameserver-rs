@@ -8,12 +8,12 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 
-use crate::transport::node_transport_spec::{ConnectServerRequest, ServerStateUpdatesRequest};
+use crate::transport::node_transport_spec::{ConnectServerRequest, CpRequest, MvRequest, ServerStateUpdatesRequest, UnzipRequest, ZipRequest};
 use crate::{AppState, ErrorResponse, StreamResponse, connect_server_handler, create_server_handler, server_state_updates_handler, start_server_handler};
 use async_trait::async_trait;
 use general_networked_filesystem::core::chain::ChainBuilder;
 use general_networked_filesystem::core::{
-    AcknowlageFrame, Direction, DrainFrame, EofFrame, ErrorFrame, FileFrame, FileHandleStatus, FrameCommons, LocalState, SetFrame, WithDelims,
+    AcknowlageFrame, Direction, DrainFrame, EofFrame, ErrorFrame, FileFrame, FileHandleStatus, FileRequestExecutable, FrameCommons, LocalState, SetFrame, SrcAndDest, WithDelims,
 };
 
 use tokio::{
@@ -529,6 +529,84 @@ impl RequestByteExecutable for StopServerRequest {
     }
 }
 
+
+
+#[async_trait]
+#[typetag::serde(name = "mv")]
+impl RequestByteExecutable for MvRequest {
+    async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
+        let request = general_networked_filesystem::core::MvRequest {
+                common: SrcAndDest { 
+                    src: self.common.src.clone(), 
+                    dest: self.common.dest.clone()
+                }
+            };
+        if let Err(e) = request.execute() {
+                return serde_json::to_vec(&ErrorResponse {
+                    error: e.to_string()
+                }).unwrap();
+            }
+        vec![]
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "cp")]
+impl RequestByteExecutable for CpRequest {
+    async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
+        let request = general_networked_filesystem::core::CpRequest {
+                common: SrcAndDest { 
+                    src: self.common.src.clone(), 
+                    dest: self.common.dest.clone()
+                }
+            };
+        if let Err(e) = request.execute() {
+                return serde_json::to_vec(&ErrorResponse {
+                    error: e.to_string()
+                }).unwrap();
+            }
+        vec![]
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "zip")]
+impl RequestByteExecutable for ZipRequest {
+    async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
+        let request = general_networked_filesystem::core::ZipRequest {
+                common: SrcAndDest { 
+                    src: self.common.src.clone(), 
+                    dest: self.common.dest.clone()
+                }
+            };
+        if let Err(e) = request.execute() {
+                return serde_json::to_vec(&ErrorResponse {
+                    error: e.to_string()
+                }).unwrap();
+            }
+        vec![]
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "unzip")]
+impl RequestByteExecutable for UnzipRequest {
+    async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
+        let request = general_networked_filesystem::core::MvRequest {
+                common: SrcAndDest { 
+                    src: self.common.src.clone(), 
+                    dest: self.common.dest.clone()
+                }
+            };
+        if let Err(e) = request.execute() {
+                return serde_json::to_vec(&ErrorResponse {
+                    error: e.to_string()
+                }).unwrap();
+            }
+        vec![]
+    }
+}
+
 #[async_trait]
 #[typetag::serde(name = "server_state_updates")]
 impl RequestStreamExecutable for ServerStateUpdatesRequest {
@@ -580,19 +658,4 @@ impl RequestStreamExecutable for ConnectServerRequest {
 }
 
 
-// #[typetag::serde]
-// impl RequestByteExecutable for StartServerRequest {
-//     fn execute(&self, state: Arc<AppState>) -> Vec<u8> {
 
-//     }
-// }
-
-// #[typetag::serde]
-// impl RequestByteExecutable for CreateServerRequest {
-//     fn execute(&self, state: Arc<AppState>) -> Vec<u8> {
-
-//     }
-// }
-
-//StartServerRequest
-//StopServerRequest

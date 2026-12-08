@@ -9,10 +9,10 @@ use tokio::{
     io::AsyncWriteExt, net::TcpStream, sync::{Mutex, Notify, RwLock, broadcast, mpsc::{self, UnboundedReceiver, UnboundedSender}, watch}, time::{sleep, timeout}
 };
 use tokio_util::sync::CancellationToken;
-use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
+use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
 use crate::{
-    ApiCalls as ToplevelApiCalls, AuthTcpMessage, ConsoleData, IncomingMessage,
-    IntegrationCommands, KubeLocalRequest, List, LogLine, NodeWithConn,
+    AuthTcpMessage, ConsoleData, IncomingMessage,
+    IntegrationCommands, KubeLocalRequest, LogLine, NodeWithConn,
     Element, ModifyElementData, Node, NodesDatabase,
     K8sType, NodeEnabled, NodeType,
     get_env_var_or_arg,
@@ -20,7 +20,7 @@ use crate::{
 };
 use crate::{
     AppState, CONNECTION_RETRY_DELAY, CONNECTION_TIMEOUT, MessagePayload,
-    MessagePayloadWithMetadata, MetadataTypes, SimpleMessage, SrcAndDest, StreamResult,
+    MessagePayloadWithMetadata, MetadataTypes, SimpleMessage, StreamResult,
 };
 use std::{
     collections::HashMap, error::Error, pin::Pin, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}
@@ -103,9 +103,7 @@ impl NodeTransportable for CapabilitiesRequest {
             return Err("No connection working".into());
         };
 
-        let mut bytes = convert_into_request(&List {
-            list: ToplevelApiCalls::Capabilities(self.capabilities.clone()),
-        })?;
+        let mut bytes = convert_into_request(&self)?;
         if connection_handler.proxy_tx.is_none(){
             return Err("no stream".into());
         }
@@ -356,7 +354,7 @@ pub(crate) async fn try_initial_connection(
         }
         tokio::time::sleep(Duration::from_secs(conn_timeout)).await;
     }
-    Err(anyhow!("err"))
+    Err(anyhow!("Error on initial connection after"))
 }
 
 
@@ -927,13 +925,7 @@ impl NodeTransportable for SetServerRequest {
             metadata: self.metadata.clone(),
             authcode: "0".to_string(),
         };
-        let bytes = match convert_into_request(&msg) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Serialization error: {}", e);
-                return Err("Failed to serialize".into());
-            }
-        };
+        let bytes = convert_into_request(&msg).unwrap();
 
         if connection_handler.proxy_tx.is_none(){
             return Err("no stream".into());
@@ -965,13 +957,7 @@ impl NodeTransportable for ServerDataRequest {
             metadata: self.metadata.clone(),
             authcode: "0".to_string(),
         };
-        let bytes = match convert_into_request(&msg) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("Serialization error: {}", e);
-                return Err("Failed to serialize".into());
-            }
-        };
+        let bytes = convert_into_request(&msg).unwrap();
 
         if connection_handler.proxy_tx.is_none(){
             return Err("no stream".into());
@@ -1430,5 +1416,30 @@ impl FileDownloadRequest {
             file,
             task_end
         }
+    }
+}
+
+impl NodeTransportable for FileOperation {
+    type Output = ();
+
+    async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
+            return Err("No connection working".into());
+        };
+        if *connection_handler.current_active_priority.lock().await > 0 {
+            return Err("high priority task is occuring and cant be interfered with".into())
+        }
+
+        let bytes = convert_into_request(&self).unwrap();
+
+        if connection_handler.proxy_tx.is_none(){
+            return Err("no stream".into());
+        }
+        let _ = connection_handler.proxy_tx.clone().unwrap().send(bytes);
+        Ok(())
     }
 }

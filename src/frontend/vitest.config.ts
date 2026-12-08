@@ -16,6 +16,8 @@ export default defineConfig({
     }
   },
   test: {
+    globalSetup: './tests/global-setup.ts',
+    setupFiles: ['./tests/browser-setup.ts'],
     browser: {
       enabled: true,
       provider: playwright({
@@ -23,7 +25,11 @@ export default defineConfig({
           executablePath: execPath,
         },
       }),
-      instances: [{ browser: 'chromium' }],
+      instances: [
+        { 
+          browser: 'chromium',
+        }
+      ],
     },
   },
 })

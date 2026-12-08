@@ -14,8 +14,14 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 
 use crate::docker::BuildImageRequest;
+use crate::frontend_types::BasicFrontendUser;
+use crate::frontend_types::FrontendButtonsListResponse;
 use crate::frontend_types::FrontendConsoleInfoResponse;
+use crate::frontend_types::FrontendNodeListResponse;
+use crate::frontend_types::FrontendServerListResponse;
+use crate::frontend_types::FrontendSrcAndDest;
 use crate::frontend_types::FrontendUserCreateRequest;
+use crate::frontend_types::FrontendUserListResponse;
 use crate::frontend_types::FrontendUserResponse;
 use crate::frontend_types::FullFrontendUserResponse;
 use crate::frontend_types::{FrontendChangeNodeRequest, FrontendNodeCreateRequest};
@@ -25,6 +31,7 @@ use crate::http::HeaderMap;
 use crate::kubernetes::{BuildDeploymentRequest, ListNodeInfoRequest};
 use crate::middleware::from_fn;
 use crate::orchestrator::kubernetes::{GetK8sTypeRequest, VerifyIsK8sGameserverRequest};
+use crate::transport::node_transport_spec::FileOperation;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -388,11 +395,6 @@ struct Statistics {
     core_data: Vec<f32>,
     metadata: String,
 }
-// a list for things like nodes, capabilities, etc
-#[derive(Debug, Serialize, Deserialize)]
-pub struct List {
-    list: ApiCalls,
-}
 
 // May be redundant, but this is a struct for incoming messages
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -417,12 +419,12 @@ struct IncomingMessageWithValue {
     authcode: String,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-struct SrcAndDest {
-    src: ApiCalls,
-    dest: ApiCalls,
-    metadata: String,
-}
+// #[derive(Debug, Deserialize, Serialize, Clone)]
+// struct SrcAndDest {
+//     src: ApiCalls,
+//     dest: ApiCalls,
+//     metadata: String,
+// }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct OidcAdditionalClaims {
@@ -434,64 +436,6 @@ struct OidcAdditionalClaims {
 impl axum_oidc::openidconnect::AdditionalClaims for OidcAdditionalClaims {}
 impl axum_oidc::AdditionalClaims for OidcAdditionalClaims {}
 
-// Some common api calls which is just what might get exchanged between the frontend and backend via api
-// this is needed rather than a bunch of structs or however else I might do it because in some cases I might not know what api call to expect
-// as it would be determined by a 'kind' flag provided by serde, and the content, be it a array or struct, be nested in json (which provides new hurdles for how to process
-// data as I cant EXPECT JSON in there)
-// TODO: phase out, this works on the outdated model where i send everything in one route which is automatically proxied
-// to the node, but this should not always be the case, atleast this was the primary use
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(tag = "kind", content = "data")]
-enum ApiCalls {
-    None,
-    Capabilities(Vec<String>),
-    NodeDataList(Vec<Node>),
-    //NodeList(Vec<String>),
-    IntergrationsDataList(Vec<Intergration>),
-    UserData(LoginData),
-    UserDataList(Vec<User>),
-    ServerDataList(Vec<Server>),
-    ButtonDataList(Vec<Button>),
-    IncomingMessage(IncomingMessage),
-    IncomingMessageWithMetadata(IncomingMessageWithMetadata),
-    // FileDataList(Vec<FsItem>),
-    Node(Node),
-    //FileOperations(FileOperations), // FileMoveOperation(String),
-    // FileCopyOperation(String),
-    // FileZipOperation(String),
-    // FileUnzipOperation(String),
-    // FileDownloadOperation(String),
-    // FileDownloadAllOperation(String),
-    // FileUploadAllOperation(String),
-}
-
-// impl fmt::Display for ApiCalls {
-//     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-//         let s = match self {
-//             ApiCalls::FileDownloadOperation(_) => "FileDownloadOperation",
-//             ApiCalls::FileZipOperation(_) => "FileZipOperation",
-//             ApiCalls::FileMoveOperation(_) => "FileMoveOperation",
-//             ApiCalls::FileUnzipOperation(_) => "FileUnzipOperation",
-//             ApiCalls::FileCopyOperation(_) => "FileCopyOperation",
-//             ApiCalls::FileUploadAllOperation(_) => "FileUploadAllOperation",
-//             ApiCalls::FileDownloadAllOperation(_) => "FileDownloadAllOperation",
-//             _ => "not implemented",
-//         };
-//         write!(f, "{}", s)
-//     }
-// }
-
-// TODO: consider using this or implimenting a broader struct for any object
-// struct ApiCallsWithAuth {
-//     jwt: String,
-//     require_auth: String,
-//     api_call: ApiCalls
-// }
-// pub enum NodeStatus {
-//     Down,
-//     Connecting,
-//     Connected
-// }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub enum CommonStatus {
@@ -566,10 +510,7 @@ enum ConnectionStatus {
 pub struct UserClient {
     current_observing_process: Option<String>,
     open_websockets: Arc<AtomicUsize>,
-    // listen_server_event: Arc<watch::Sender<ListenServerEvent>>,
     server_change_event: Arc<Notify>,
-    // server_connection: Option<broadcast::Sender<String>>,
-    // cached_status_type: (watch::Sender<String>, watch::Receiver<String>),
     connection_status: watch::Sender<ConnectionStatus>
 }
 pub trait Logger {
@@ -579,14 +520,7 @@ pub trait Logger {
 enum LoggingStatus {
     None,
 }
-// enum UserPollingEvent {
-//     Remove(i128),
-//     Add(i128),
-//     None
-// }
-// enum ServerState {
-//     Up
-// }
+
 #[derive(Debug)]
 pub enum StatusMethod {
     Poll,
@@ -600,17 +534,13 @@ pub struct ServerProcesses {
     logging_status: watch::Sender<LoggingStatus>,
     logger: Option<Arc<Box<dyn Logger + Send + Sync>>>,
     observing_users: Arc<AtomicUsize>,
-    // console_in: Option<UnboundedSender<Vec<u8>>>,
-    // console_out: Option<ConsoleStdout>,
     change_console_event: Arc<Notify>,
     console_interface: ConsoleInterface,
     poll_server_event: Arc<Notify>,
     rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
-    // polling_active: bool,
     status_method: watch::Sender<StatusMethod>,
     status: ServerStatus,
     intention: watch::Sender<Intention>
-    // user_polling_event: watch::Sender<UserPollingEvent>
 }
 
 #[derive(Clone, Debug)]
@@ -629,22 +559,16 @@ pub enum ServerCheckEvent {
 // #[derive(Default)]
 #[derive(Clone)]
 pub struct AppState {
-    // tx: tokio::sync::broadcast::Sender<Vec<u8>>,
-    // rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
     additonal_nodes: DashMap<String, NodeWithConn>,
     current_node: Option<NodeWithConn>,
     user_clients: Arc<DashMap<i128, Arc<RwLock<UserClient>>>>,
-    // ws_tx: broadcast::Sender<String>,
-    // server_start_event: Arc<Notify>,
-    //ws_rx: broadcast::Receiver<String>,
-    // server_console: Option<broadcast::Sender<String>>,
     server_processes: Arc<DashMap<String, Arc<ArcSwap<ServerProcesses>>>>,
     server_check_event: watch::Sender<ServerCheckEvent>,
     base_path: String,
     client: OrchestratorClients,
     database: database::database::Database,
     lock: Arc<AtomicBool>,
-    filesystem: FileSystemHandler, // filesystem: Option<RemoteFileSystem<TcpFs>>
+    filesystem: FileSystemHandler, 
 }
 
 // Looks for a env varible, if its not found, try the specified default, if none is found it will use the default of whatever that type is
@@ -775,8 +699,6 @@ async fn spawn_server_background_tasks(
                                 timeout: false
                             };
                             if let Ok(mut rx) = server_state_request.stream_transport(inner_arc_state.clone()).await {
-                                // let inner_process_guard = process_guard.clone();
-                                // tokio::spawn(async move {
                                 loop {
                                     let status = rx.borrow().clone();
                                     if status != process_guard.load().status {
@@ -811,7 +733,6 @@ async fn spawn_server_background_tasks(
                                     }
                                     let _ = rx.changed().await;
                                 } 
-                                //});
                             }
                         } else {
                             if matches!(*process_guard.load().intention.borrow(), Intention::Stopping){
@@ -1160,7 +1081,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/users", get(users))
         .route("/api/ws", get(ws_handler))
         .route("/api/download/{*wildcard}", get(stream_file_download))
-        .route("/api/fileoperations", post(file_operations))
+        .route("/api/operations/{*wildcard}", post(file_operations))
         .route("/api/statistics", get(statistics))
         .route("/api/getsettings", get(get_settings))
         .route("/api/awaitstatus/{*wildcard}", get(ongoing_server_status))
@@ -1171,7 +1092,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/modifyintergrations", post(modify_intergration))
         .route("/api/deleteintergrations", post(delete_intergration))
         .route("/api/rconcommand", post(rcon_command))
-        .route("/api/refreshstatus", post(refresh_status))
         .route("/api/setsettings", post(set_settings))
         .route("/api/changenode", put(change_node))
         .route("/api/migrate", post(migrate))
@@ -1563,8 +1483,10 @@ async fn file_operations(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<SrcAndDest>,
+    axum::extract::Path(operation): axum::extract::Path<String>,
+    Json(request): Json<FrontendSrcAndDest>,
 ) -> StatusCode {
+
     let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
@@ -1572,14 +1494,22 @@ async fn file_operations(
         return StatusCode::UNAUTHORIZED;
     }
 
-    let request_bytes = serde_json::to_vec(&request).unwrap_or_default();
+    let operation_request = match operation.as_str() {
+        "mv" => FileOperation::Mv { common: request.common },
+        "cp" => FileOperation::Cp { common: request.common },
+        "zip" => FileOperation::Zip { common: request.common },
+        "unzip" => FileOperation::Unzip { common: request.common },
+        _ => return StatusCode::UNPROCESSABLE_ENTITY,
+    };
 
-    // if let Some(tx) = &state.internal_tx {
-    //     let _ = tx.send(request_bytes);
-    // }
+    if let Err(_) = operation_request.node_transport(&state).await {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
 
     StatusCode::CREATED
 }
+
+
 
 #[axum::debug_handler]
 async fn upload(
@@ -1791,7 +1721,7 @@ async fn migrate(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<SrcAndDest>,
+    Json(request): Json<FrontendSrcAndDest>,
 ) -> impl IntoResponse {
     let state = arc_state.load();
 
@@ -1801,40 +1731,10 @@ async fn migrate(
         //return "unauthorized";
     }
 
-    let migrate_request = MigrateRequest { common: request };
+    let migrate_request = MigrateRequest { common: request.common };
     let _ = migrate_request.node_transport(&state).await;
 
     StatusCode::OK.into_response()
-}
-
-// TODO: see if this is really a nessesary route
-async fn refresh_status(
-    State(arc_state): State<Arc<ArcSwap<AppState>>>,
-    // auth_session: AuthSession,
-    // headers: HeaderMap,
-) {
-    // Status::Up
-    // let mut state = arc_state.write().await;
-    // // let mut authorized = false;
-    // // if let Some(user) = auth_session.user {
-    // //     if user.user_perms.iter().any(|user_perm| user_perm.perm == "admin"){
-    // //         authorized = true;
-    // //     }
-    // // }
-    // // if let Some(token) = get_auth_bearer(headers) {
-    // //     if resolve_token_perms(state.clone(), token).iter().any(|user_perm| user_perm.perm == "admin"){
-    // //         authorized = true;
-    // //     }
-    // // }
-    // // if !authorized {
-    // state.conn_status = {
-    //     if check_channel_health(&mut state).await {
-    //         Status::Up
-    //     } else {
-    //         Status::Down
-    //     }
-    // };
-    //}
 }
 
 async fn fetch_current_node(
@@ -1943,8 +1843,8 @@ async fn get_buttons(
         }
         Err(err) => eprintln!("Error fetching DB buttons: {}", err),
     }
-    Ok(Json(List {
-        list: ApiCalls::ButtonDataList(button_list),
+    Ok(Json(FrontendButtonsListResponse {
+        list: button_list,
     }))
 }
 
@@ -3229,13 +3129,18 @@ async fn get_integrations(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
 
     match result {
-        Ok(intergrations) => Ok((
-            StatusCode::OK,
-            Json(List {
-                list: ApiCalls::IntergrationsDataList(intergrations),
-            }),
-        )
-            .into_response()),
+        Ok(intergrations) => {
+            Ok(
+                StatusCode::OK.into_response(),
+                // (
+                //     StatusCode::OK,
+                //     Json(List {
+                //         list: ApiCalls::IntergrationsDataList(intergrations),
+                //         }),
+                // )
+                // .into_response()
+            )
+        },
 
         Err(status) => Ok(status.into_response()),
     }
@@ -3792,10 +3697,13 @@ async fn users(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // TODO: use FullFrontendUserResponse 
-    Ok(Json(List {
-        list: ApiCalls::UserDataList(users),
-    }))
+    Ok(Json(FrontendUserListResponse {
+        list: users.iter().map(|u| BasicFrontendUser {
+            user: u.username.clone(),
+            user_perms: u.user_perms.clone(),
+            user_type: u.user_type.clone(),
+        }).collect()
+    }).into_response())
 }
 
 // Capabilities (in this function) notifies the frontend if th backend has certain things enabled, like a
@@ -3921,8 +3829,8 @@ async fn get_nodes(
         })
         .collect();
 
-    Ok(Json(List {
-        list: ApiCalls::NodeDataList(regular_node_list),
+    Ok(Json(FrontendNodeListResponse {
+        list: regular_node_list,
     }))
 }
 
@@ -3930,15 +3838,15 @@ async fn get_servers(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
     headers: HeaderMap,
-) -> Result<Json<List>, StatusCode> {
+) -> Result<Json<FrontendServerListResponse>, StatusCode> {
     let state = arc_state.load();
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let result = match state.database.fetch_all_servers().await {
-        Ok(servers) => Ok(Json(List {
-            list: ApiCalls::ServerDataList(servers),
+        Ok(servers) => Ok(Json(FrontendServerListResponse {
+            list: servers,
         })),
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
@@ -4312,57 +4220,6 @@ fn get_auth_bearer(headers: HeaderMap) -> Option<String> {
         .map(|token| token.to_string())
 }
 
-// fn normalize_and_secure_path(path: &str) -> Result<String, StatusCode> {
-//     use std::path::{Component, PathBuf};
-
-//     let path = path.trim();
-
-//     let path_buf = PathBuf::from(path);
-
-//     let mut normalized = PathBuf::new();
-//     for component in path_buf.components() {
-//         match component {
-//             Component::Normal(part) => normalized.push(part),
-//             Component::RootDir => {
-//                 continue;
-//             }
-//             Component::CurDir => {
-//                 continue;
-//             }
-//             Component::ParentDir => {
-//                 if normalized.components().count() > 0 {
-//                     normalized.pop();
-//                 }
-//             }
-//             _ => {
-//                 return Err(StatusCode::BAD_REQUEST);
-//             }
-//         }
-//     }
-
-//     let normalized_str = normalized.to_string_lossy().to_string();
-
-//     let server_prefix = "server/";
-//     let final_path = if normalized_str.starts_with(server_prefix) {
-//         normalized_str
-//     } else if normalized_str.is_empty() {
-//         return Err(StatusCode::BAD_REQUEST);
-//     } else {
-//         format!("{}{}", server_prefix, normalized_str)
-//     };
-
-//     if !final_path.starts_with(server_prefix) {
-//         eprintln!("Path traversal attempt blocked: {} -> {}", path, final_path);
-//         return Err(StatusCode::FORBIDDEN);
-//     }
-
-//     if final_path.contains('\0') {
-//         eprintln!("Null byte in path blocked: {}", final_path);
-//         return Err(StatusCode::BAD_REQUEST);
-//     }
-
-//     Ok(final_path)
-// }
 
 // Unit tests
 #[cfg(test)]
@@ -4452,28 +4309,16 @@ mod tests {
         let (fs_sender_tx, fs_sender_rx) = flume::unbounded();
         let filesystem =
             FileSystemHandler::new(fs_sender_tx, fs_sender_rx, Direction::Server);
-        // filesystem.set_start_delimiter("\\f".as_bytes().to_vec());
-        // filesystem.set_end_delimiter("//f".as_bytes().to_vec());
 
-        // let cached_status_type = watch::channel(String::new()).0;
         let server_check_event = watch::channel(ServerCheckEvent::None).0;
 
   
         let state: AppState = AppState {
-            // tx: tx,
-            // rx: rx,
-            // ws_tx: ws_tx.clone(),
-            // ws_rx: ws_rx.resubscribe(),
-            // server_console: None,
             base_path: base_path.clone(),
             current_node: None,
             database: database.clone(),
             client,
             additonal_nodes: nodes,
-            // cached_status_type,
-            // poll_server_event: Arc::new(Notify::new()),
-            // rcon_connection,
-            // current_server,
             lock: Arc::new(AtomicBool::new(false)),
             filesystem,
             user_clients: Arc::new(DashMap::new()),
@@ -4653,12 +4498,6 @@ mod tests {
             Ok(database)
         }
 
-        // #[tokio::test]
-        // #[serial]
-        // async fn has_k8s_client(){
-        //     Client::try_default().await?;
-        //     assert!(true);
-        // }
 
         mod server {
             use serial_test::serial;

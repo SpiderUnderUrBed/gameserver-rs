@@ -1,40 +1,69 @@
-import { expect, test } from 'vitest'
+import { expect, test, beforeEach, describe, it } from 'vitest'
 import { fileBrowserStore } from '../src/lib/stores/fileBrowserStore.svelte'
-// import { sum } from './sum.js'
+import { UserSchema, userStore } from '../src/lib/stores/usersStore.svelte'
+import { shouldNotifyOnce } from '../src/lib/utils/sessionNotification';
 
-// export function sum(a: number, b: number) {
-//   return a + b
-// }
+import * as v from 'valibot'
 
-// test('adds 1 + 2 to equal 3', () => {
-//   expect(sum(1, 2)).toBe(3)
-// })
 
-await fetch('/api/signin', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-  body: new URLSearchParams({ user: 'testing', password: 'test' }),
-  credentials: 'include',
+const runAllTests = import.meta.env.VITE_ALL_TESTS === '1'
+
+describe.runIf(runAllTests)('tests server creation', () => {
+  it('tests server creation', async () => {
+    expect.assert(true);
+  })
 })
 
-test('fetches files into the store', async () => {
-  await fileBrowserStore.fetchFiles("/")
+describe('userStore', async () => {
+  it('fetches the users', async () => {
+    await expect(userStore.getOwnUser()).resolves.toBeDefined();
+    await userStore.fetchUsers();
 
-  expect(fileBrowserStore.loading).toBe(false)
-  expect(fileBrowserStore.error).toBeNull()
-  console.log(fileBrowserStore.items);
-  // expect(fileBrowserStore.items).toEqual(expectedItems)
+    expect(userStore.users.length).greaterThanOrEqual(1);
+    expect(userStore.users).toEqual(expect.arrayContaining([
+      expect.schemaMatching(
+        UserSchema
+    )]));
+  });
 })
-// test('get request to /api/users and see if it returns a successful response', async () => {
-//   const response = await fetch('/api/users')
- 
 
-//   console.log('Result of /api/users:', {
-//     status: response.status,
-//     ok: response.ok,
-//   })
-//   const body = await response.json()
-//   console.log('body: ', body);
+describe('fileBrowserStore', async () => {
+  it('fetches some files', async () => {
+    await fileBrowserStore.fetchFiles("/")
 
-//   expect(response.ok).toBe(true)
-// })
+    expect(fileBrowserStore.loading).toBe(false)
+    expect(fileBrowserStore.error).toBeNull()
+  });
+})
+
+// describe('settingsStore', async () => {
+//   it('fetches some files', async () => {
+//   });
+// });
+
+describe('shouldNotifyOnce', () => {
+  beforeEach(() => {
+    const values = new Map<string, string>();
+
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      value: {
+        clear: () => values.clear(),
+        getItem: (name: string) => values.get(name) ?? null,
+        key: (index: number) => Array.from(values.keys())[index] ?? null,
+        removeItem: (name: string) => values.delete(name),
+        setItem: (name: string, value: string) => values.set(name, String(value)),
+        get length() {
+          return values.size;
+        }
+      },
+      configurable: true,
+      writable: true
+    });
+  });
+
+  it('fires once per browser session for the same key', () => {
+    expect(shouldNotifyOnce('node-warning')).toBe(true);
+    expect(shouldNotifyOnce('node-warning')).toBe(false);
+    expect(shouldNotifyOnce('server-warning')).toBe(true);
+  });
+});
