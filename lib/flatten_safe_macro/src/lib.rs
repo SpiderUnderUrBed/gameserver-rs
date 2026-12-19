@@ -12,7 +12,6 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut tag_key: String = "message".to_string();
     let mut tag_value: Option<String> = None;
-    let mut unflatten = false;
 
     if !attr.is_empty() {
         let parser = Punctuated::<Meta, Token![,]>::parse_terminated;
@@ -22,59 +21,39 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
         };
 
         for meta in metas {
-            match &meta {
-                Meta::Path(p) => {
-                    if p.is_ident("unflatten") {
-                        unflatten = true;
-                    } else {
+            if let Meta::NameValue(nv) = &meta {
+                let ident = match nv.path.get_ident() {
+                    Some(i) => i.to_string(),
+                    None => continue,
+                };
+                let lit_str = match &nv.value {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: Lit::Str(s), ..
+                    }) => s.value(),
+                    _ => {
                         return syn::Error::new_spanned(
-                            p,
-                            "flatten_safe: unknown flag (expected `unflatten`)",
+                            &nv.value,
+                            "flatten_safe: expected a string literal",
+                        )
+                        .to_compile_error()
+                        .into();
+                    }
+                };
+
+                match ident.as_str() {
+                    "tag_key" => tag_key = lit_str,
+                    "tag_value" => tag_value = Some(lit_str),
+                    other => {
+                        return syn::Error::new_spanned(
+                            &nv.path,
+                            format!("flatten_safe: unknown argument `{other}`"),
                         )
                         .to_compile_error()
                         .into();
                     }
                 }
-                Meta::NameValue(nv) => {
-                    let ident = match nv.path.get_ident() {
-                        Some(i) => i.to_string(),
-                        None => continue,
-                    };
-                    let lit_str = match &nv.value {
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: Lit::Str(s), ..
-                        }) => s.value(),
-                        _ => {
-                            return syn::Error::new_spanned(
-                                &nv.value,
-                                "flatten_safe: expected a string literal",
-                            )
-                            .to_compile_error()
-                            .into();
-                        }
-                    };
-
-                    match ident.as_str() {
-                        "tag_key" => tag_key = lit_str,
-                        "tag_value" => tag_value = Some(lit_str),
-                        other => {
-                            return syn::Error::new_spanned(
-                                &nv.path,
-                                format!("flatten_safe: unknown argument `{other}`"),
-                            )
-                            .to_compile_error()
-                            .into();
-                        }
-                    }
-                }
-                _ => {}
             }
         }
-    }
-
-    if input.attrs.iter().any(|a| a.path().is_ident("unflatten")) {
-        unflatten = true;
-        input.attrs.retain(|a| !a.path().is_ident("unflatten"));
     }
 
     let fields = match &mut input.data {
@@ -110,22 +89,17 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
         }
     }
 
-    if unflatten && flatten_field.is_some() {
-        return syn::Error::new_spanned(
-            &input,
-            "flatten_safe: `unflatten` cannot be combined with a #[flatten] field",
-        )
-        .to_compile_error()
-        .into();
-    }
-    if !unflatten && flatten_field.is_none() {
-        return syn::Error::new_spanned(
-            &input,
-            "flatten_safe requires exactly one field marked #[flatten] (or use `unflatten`)",
-        )
-        .to_compile_error()
-        .into();
-    }
+    let flatten_field = match flatten_field {
+        Some(f) => f,
+        None => {
+            return syn::Error::new_spanned(
+                &input,
+                "flatten_safe requires exactly one field marked #[flatten]",
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
 
     input
         .attrs
@@ -134,6 +108,9 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
         .attrs
         .push(syn::parse_quote!(#[serde(try_from = "::serde_json::Value")]));
 
+    let flat_ident = flatten_field.ident.clone().unwrap();
+    let flat_ty = flatten_field.ty.clone();
+
     let other_idents: Vec<_> = other_fields
         .iter()
         .map(|f| f.ident.clone().unwrap())
@@ -141,52 +118,21 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
     let other_tys: Vec<_> = other_fields.iter().map(|f| f.ty.clone()).collect();
     let other_names: Vec<_> = other_idents.iter().map(|i| i.to_string()).collect();
 
-    let flat_let = flatten_field.as_ref().map(|ff| {
-        let flat_ident = ff.ident.clone().unwrap();
-        let flat_ty = ff.ty.clone();
-        let flat_value_expr = if let Some(tag_val) = &tag_value {
-            quote! {
-                {
-                    let mut patched = value.clone();
-                    if let ::serde_json::Value::Object(map) = &mut patched {
-                        map.insert(
-                            #tag_key.to_string(),
-                            ::serde_json::Value::String(#tag_val.to_string()),
-                        );
-                    }
-                    patched
-                }
-            }
-        } else {
-            quote! { value.clone() }
-        };
+    let flat_value_expr = if let Some(tag_val) = &tag_value {
         quote! {
-            let #flat_ident: #flat_ty = ::serde_json::from_value(#flat_value_expr)?;
-        }
-    });
-    let flat_init = flatten_field.as_ref().map(|ff| {
-        let flat_ident = ff.ident.clone().unwrap();
-        quote! { #flat_ident, }
-    });
-
-    let tag_check = if unflatten {
-        tag_value.as_ref().map(|tag_val| {
-            quote! {
-                match value.get(#tag_key).and_then(|v| v.as_str()) {
-                    ::std::option::Option::Some(t) if t == #tag_val => {}
-                    other => {
-                        return ::std::result::Result::Err(
-                            <::serde_json::Error as ::serde::de::Error>::custom(format!(
-                                "expected `{}` = `{}`, got {:?}",
-                                #tag_key, #tag_val, other
-                            )),
-                        );
-                    }
+            {
+                let mut patched = value.clone();
+                if let ::serde_json::Value::Object(map) = &mut patched {
+                    map.insert(
+                        #tag_key.to_string(),
+                        ::serde_json::Value::String(#tag_val.to_string()),
+                    );
                 }
+                patched
             }
-        })
+        }
     } else {
-        None
+        quote! { value.clone() }
     };
 
     let try_from_impl = quote! {
@@ -194,8 +140,7 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
             type Error = ::serde_json::Error;
 
             fn try_from(value: ::serde_json::Value) -> ::std::result::Result<Self, Self::Error> {
-                #tag_check
-                #flat_let
+                let #flat_ident: #flat_ty = ::serde_json::from_value(#flat_value_expr)?;
                 #(
                     let #other_idents: #other_tys = ::serde_json::from_value(
                         value.get(#other_names)
@@ -204,7 +149,7 @@ pub fn flatten_safe(attr: TokenStream, item: TokenStream) -> TokenStream {
                     )?;
                 )*
                 Ok(#struct_name {
-                    #flat_init
+                    #flat_ident,
                     #( #other_idents, )*
                 })
             }
