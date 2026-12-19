@@ -78,7 +78,7 @@ grpc_experimental = [
 [workspace]
 members = [
     "gameserver"
-, "k8s_orchestrator_node", "lib/flatten_safe_macro", "lib/general_networked_filesystem", "lib/k8s_orchestrator"]
+, "k8s_orchestrator_node", "lib/flatten_safe_macro", "lib/general_networked_filesystem", "lib/k8s_orchestrator", "lib/dyn_structural", "lib/dyn_structural/macros",]
 
 [[bin]]
 name = "gameserver-rs"

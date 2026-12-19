@@ -9,7 +9,7 @@ use tokio::{
     io::AsyncWriteExt, net::TcpStream, sync::{Mutex, Notify, RwLock, broadcast, mpsc::{self, UnboundedReceiver, UnboundedSender}, watch}, time::{sleep, timeout}
 };
 use tokio_util::sync::CancellationToken;
-use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
+use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServer, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
 use crate::{
     AuthTcpMessage, ConsoleData, IncomingMessage,
     IntegrationCommands, KubeLocalRequest, LogLine, NodeWithConn,
@@ -500,7 +500,11 @@ impl NodeTransportable for DeleteServerRequest {
     }
 }
 
-
+#[derive(Serialize)]
+struct OutboundServerRequest {
+    #[serde(flatten)]
+    request: CreateServer
+}
 
 impl StreamTransportable for CreateServerRequest {
     type Output = ();
@@ -516,11 +520,8 @@ impl StreamTransportable for CreateServerRequest {
             return Err("No connection working".into());
         };
 
-        let mut bytes = convert_into_request(&MessagePayloadWithMetadata {
-            r#type: "command".to_string(),
-            message: "create_server".to_string(),
-            metadata: self.metadata.clone(),
-            authcode: "".to_string(),
+        let bytes = convert_into_request(&OutboundServerRequest {
+            request: self.details.clone(),
         }).unwrap();
 
         let state = arc_state.load();
@@ -919,13 +920,7 @@ impl NodeTransportable for SetServerRequest {
             return Err("high priority task is occuring and cant be interfered with".into())
         }
 
-        let msg = MessagePayloadWithMetadata {
-            r#type: "command".to_string(),
-            message: "set_server".to_string(),
-            metadata: self.metadata.clone(),
-            authcode: "0".to_string(),
-        };
-        let bytes = convert_into_request(&msg).unwrap();
+        let bytes = convert_into_request(&self).unwrap();
 
         if connection_handler.proxy_tx.is_none(){
             return Err("no stream".into());
@@ -951,12 +946,12 @@ impl NodeTransportable for ServerDataRequest {
             return Err("high priority task is occuring and cant be interfered with".into())
         }
 
-        let msg = MessagePayloadWithMetadata {
+        let msg = MessagePayload {
             r#type: "command".to_string(),
             message: "server_data".to_string(),
-            metadata: self.metadata.clone(),
             authcode: "0".to_string(),
         };
+
         let bytes = convert_into_request(&msg).unwrap();
 
         if connection_handler.proxy_tx.is_none(){

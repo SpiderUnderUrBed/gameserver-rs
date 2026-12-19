@@ -257,8 +257,25 @@ impl NodeTransportable for CreateServerRequest {
         };
 
         let request = proto::CreateServerRequest {
-            metadata: Some(self.metadata.clone().into()),
+            servername: self.details.servername.clone(),
+            provider: self.details.provider.clone(),
+            providertype: self.details.providertype.clone(),
+            location: self.details.location.clone(),
+            create: self.details.create.clone(),
+            server_metadata: {
+                if let Some(metadata) = &self.details.server_metadata {
+                    Some(
+                        proto::ServerMetadata {
+                            start_keyword: metadata.start_keyword.clone(),
+                            stop_keyword: metadata.stop_keyword.clone(),
+                        }
+                    )
+                } else {
+                    None
+                }
+            },
         };
+
         let _ = clients
             .server_edit_client
             .clone()
@@ -405,7 +422,23 @@ impl StreamTransportable for CreateServerRequest {
         };
 
         let request = proto::CreateServerRequest {
-            metadata: Some(self.metadata.clone().into()),
+            servername: self.details.servername.clone(),
+            provider: self.details.provider.clone(),
+            providertype: self.details.providertype.clone(),
+            location: self.details.location.clone(),
+            create: self.details.create.clone(),
+            server_metadata: {
+                if let Some(metadata) = &self.details.server_metadata {
+                    Some(
+                        proto::ServerMetadata {
+                            start_keyword: metadata.start_keyword.clone(),
+                            stop_keyword: metadata.stop_keyword.clone(),
+                        }
+                    )
+                } else {
+                    None
+                }
+            },
         };
 
         let Some(clients) = connection_handler.clients.as_ref().clone() else {
@@ -648,10 +681,7 @@ impl NodeTransportable for SetServerRequest {
         };
 
         let set_server_request = proto::SetServerRequest {
-            message: "set_server".to_string(),
-            r#type: "command".to_string(),
-            metadata: Some(self.metadata.clone().into()),
-            authcode: "0".to_string(),
+            servername: self.servername.clone()
         };
         let _ = clients
             .server_manage_client
@@ -1012,8 +1042,7 @@ impl Into<proto::MetadataTypes> for MetadataTypes {
                 providertype,
                 location,
                 sandbox,
-                server_metadata,
-            } => proto::MetadataTypes {
+                server_metadata, create } => proto::MetadataTypes {
                 kind: "Server".to_string(),
                 data: serde_json::to_string(&MetadataTypes::Server {
                     servername: servername,
@@ -1022,6 +1051,7 @@ impl Into<proto::MetadataTypes> for MetadataTypes {
                     location: location,
                     sandbox: sandbox,
                     server_metadata: server_metadata,
+                    create,
                 })
                 .unwrap(),
             },

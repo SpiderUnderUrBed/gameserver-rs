@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ServerStatus, database::databasespec::{Button, Node, Server, UserPerm, UserSettings, UserTimestamps}, transport::node_transport_spec::SrcAndDest};
+use crate::{ServerStatus, database::databasespec::{Button, Node, Server, ServerMetadata, UserPerm, UserSettings, UserTimestamps}, transport::node_transport_spec::{CreateServer, SrcAndDest}};
 use crate::UserType;
 
 
@@ -45,6 +45,27 @@ pub struct FrontendServerListResponse {
     pub list: Vec<Server>
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct FrontendServerCreate {
+    #[serde(flatten)]
+    pub common: CreateServer
+}
+
+impl Into<Server> for FrontendServerCreate {
+    fn into(self) -> Server {
+        Server {
+            servername: self.common.servername,
+            provider: self.common.provider,
+            providertype: self.common.providertype,
+            location: self.common.location,
+            sandbox: self.common.sandbox,
+            created: false,
+            node: self.common.node,
+            server_metadata: self.common.server_metadata,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct FrontendButtonsListResponse {
     pub list: Vec<Button>
@@ -75,3 +96,4 @@ pub struct FrontendSrcAndDest {
     #[serde(flatten)]
     pub common: SrcAndDest
 }
+

@@ -151,14 +151,23 @@ impl ServerEdit for Connection {
         // //let inner = request.into_inner();
         let (tx, rx) = mpsc::channel(32);
 
-        let create_server_request = CreateServerRequest {
-            common: IncomingMessageWithMetadata {
-                metadata: request.get_ref().clone().metadata.unwrap().into(),
-                message: "create_server".to_string(),
-                message_type: "command".to_string(),
-                authcode: "0".to_string(),
-            },
+        let create_server_request = CreateServerRequest { 
+            servername: todo!(), 
+            provider: todo!(), 
+            providertype: todo!(), 
+            location: todo!(), 
+            sandbox: todo!(), 
+            create: todo!(),
+            node: todo!(), 
+            server_metadata: todo!() 
         };
+            // common: IncomingMessageWithMetadata {
+            //     metadata: request.get_ref().clone().metadata.unwrap().into(),
+            //     message: "create_server".to_string(),
+            //     message_type: "command".to_string(),
+            //     authcode: "0".to_string(),
+            // },
+
         
         let raw_stream = create_server_handler(&self.state.clone(), create_server_request, "unknown".into()).await
                         .map_err(|_| tonic::Status::internal("failed to create server"))?;
@@ -329,12 +338,7 @@ impl ServerManage for Connection {
         request: tonic::Request<proto::SetServerRequest>,
     ) -> std::result::Result<tonic::Response<proto::SetServerResponse>, tonic::Status> {
         let server_set_request = SetServerRequest {
-            common: IncomingMessageWithMetadata {
-                message: "set_server".to_string(),
-                message_type: "command".to_string(),
-                metadata: request.get_ref().metadata.clone().unwrap().into(),
-                authcode: "0".to_string(),
-            },
+            servername: request.get_ref().servername.clone().into()
         };
 
         

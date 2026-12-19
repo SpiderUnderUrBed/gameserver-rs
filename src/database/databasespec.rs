@@ -463,7 +463,7 @@ pub struct Node {
     pub ip: String,
     pub node_enabled: NodeEnabled,
     pub nodetype: NodeType,
-
+    pub servers: Vec<String>,
     #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(flatten))]
     pub timestamps: NodeTimestamps,
 
@@ -508,8 +508,8 @@ pub struct Intergration {
     derive(sqlx::Type)
 )]
 pub struct ServerMetadata {
-    start_keyword: Option<String>,
-    stop_keyword: Option<String>
+    pub(crate) start_keyword: String,
+    pub(crate) stop_keyword: String
 }
 
 // I made the mistake of NOT documenting my original plans for provider and providertype,
@@ -527,8 +527,8 @@ pub struct Server {
     pub providertype: String,
     pub location: String,
     pub sandbox: bool,
-    #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
-    pub node: Option<Node>,
+    pub created: bool,
+    pub node: String,
     #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
     pub server_metadata: Option<ServerMetadata>,
 }
@@ -588,7 +588,7 @@ pub trait ServerDatabase {
     ) -> Result<Option<Server>, Box<dyn Error + Send + Sync>>;
     async fn create_server_in_db(
         &self,
-        server: ModifyElementData,
+        server: Server,
     ) -> Result<StatusCode, Box<dyn Error + Send + Sync>>;
     async fn remove_server_in_db(
         &self,

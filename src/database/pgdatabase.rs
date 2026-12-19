@@ -1,5 +1,4 @@
-use bcrypt::hash;
-use bcrypt::DEFAULT_COST;
+
 use sqlx::{Pool, Postgres as SqlxPostgres};
 
 use crate::StatusCode;
@@ -12,8 +11,6 @@ use crate::database::database::databasespec::{ModifyElementData, Element, User, 
 };
 
 
-use chrono::DateTime;
-use chrono::Utc;
 #[derive(Clone)]
 pub struct Database {
     connection: Pool<SqlxPostgres>,
@@ -77,6 +74,7 @@ impl Database {
                 ip         VARCHAR NOT NULL,
                 nodetype   TEXT DEFAULT 'unknown',
                 node_enabled TEXT DEFAULT 'unknown',
+                servers    TEXT[] NOT NULL DEFAULT '{}',
                 servers_last_modified TIMESTAMPTZ NULL,
 
                 created_at TIMESTAMPTZ DEFAULT now(),
@@ -90,7 +88,8 @@ impl Database {
                 providertype VARCHAR NOT NULL,
                 location     VARCHAR NOT NULL,
                 sandbox      BOOLEAN NOT NULL DEFAULT true,
-                node         JSONB NOT NULL DEFAULT '{}'::jsonb,
+                node         VARCHAR NOT NULL,
+                created      BOOLEAN NOT NULL DEFAULT false,
                 server_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
                 created_at   TIMESTAMPTZ DEFAULT now(),
                 updated_at   TIMESTAMPTZ DEFAULT now()
@@ -309,12 +308,13 @@ impl NodesDatabase for Database {
             }
 
             let _result = sqlx::query_as::<_, Node>(
-                "INSERT INTO nodes (nodename, ip, nodetype, node_enabled) VALUES ($1, $2, $3, $4) RETURNING *"
+                "INSERT INTO nodes (nodename, ip, nodetype, node_enabled, servers) VALUES ($1, $2, $3, $4, $5) RETURNING *"
             )
             .bind(&node_data.nodename)
             .bind(&node_data.ip)
             .bind(&node_data.nodetype)
             .bind(&node_data.node_enabled)
+            .bind(&node_data.servers)
             .fetch_one(&self.connection)
             .await?;
 
@@ -342,7 +342,7 @@ impl NodesDatabase for Database {
             let result = sqlx::query(
                 r#"
                 UPDATE nodes 
-                SET ip = $1, nodetype = $2, node_enabled = $3, servers_last_modified = $4, updated_at = NOW()
+                SET ip = $1, nodetype = $2, node_enabled = $3, servers_last_modified = $4, servers = $5, updated_at = NOW()
                 WHERE nodename = $5
                 "#
             )
@@ -351,6 +351,7 @@ impl NodesDatabase for Database {
             .bind(&node_data.node_enabled)
             .bind(&node_data.nodename)
             .bind(&node_data.timestamps.servers_last_modified)
+            .bind(&node_data.servers)
             .execute(&self.connection)
             .await?;
 
@@ -388,32 +389,29 @@ impl ServerDatabase for Database {
         Ok(server)
     }
     
-    async fn create_server_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::Server(server) = element.element {
-            if server.servername.is_empty() {
-                return Err("Need to have specified a server name".into());
-            }
-            let existing = self.get_from_servers_database(&server.servername).await?;
-            if existing.is_some() {
-                return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
-            }
-
-            sqlx::query_as::<_, Server>(
-                "INSERT INTO servers (servername, provider, providertype, location, sandbox, node) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *"
-            )
-            .bind(&server.servername)
-            .bind(&server.provider)
-            .bind(&server.providertype)
-            .bind(&server.location)
-            .bind(&server.sandbox)
-            .bind(sqlx::types::Json(&server.node)) 
-            .fetch_one(&self.connection)
-            .await?;
-
-            Ok(StatusCode::CREATED)
-        } else {
-            Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)))
+    async fn create_server_in_db(&self, server: Server) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
+        if server.servername.is_empty() {
+            return Err("Need to have specified a server name".into());
         }
+        let existing = self.get_from_servers_database(&server.servername).await?;
+        if existing.is_some() {
+            return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
+        }
+
+        sqlx::query_as::<_, Server>(
+            "INSERT INTO servers (servername, provider, providertype, location, sandbox, node, created) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *"
+        )
+        .bind(&server.servername)
+        .bind(&server.provider)
+        .bind(&server.providertype)
+        .bind(&server.location)
+        .bind(&server.sandbox)
+        .bind(&server.node)
+        .bind(&server.created) 
+        .fetch_one(&self.connection)
+        .await?;
+
+        Ok(StatusCode::CREATED)
     }
     async fn simple_remove_server_in_db(&self, servername: String) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
             let result = sqlx::query("DELETE FROM servers WHERE servername = $1")

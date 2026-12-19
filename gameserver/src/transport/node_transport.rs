@@ -507,6 +507,7 @@ impl RequestByteExecutable for SetFilterRequest {
 
 #[async_trait]
 #[typetag::serde(name = "set_server")]
+#[dyn_structural::register]
 impl RequestByteExecutable for SetServerRequest {
     async fn execute(&self, state: Arc<AppState>, addr: String) -> Vec<u8> {
         serde_json::to_vec(&set_server_handler(&state, self.clone(), addr).await).unwrap()
@@ -633,6 +634,7 @@ impl RequestStreamExecutable for StartServerRequest {
 
 #[async_trait]
 #[typetag::serde(name = "create_server")]
+#[dyn_structural::register]
 impl RequestStreamExecutable for CreateServerRequest {
     async fn execute_stream(
         &self,

@@ -18,6 +18,7 @@ use crate::frontend_types::BasicFrontendUser;
 use crate::frontend_types::FrontendButtonsListResponse;
 use crate::frontend_types::FrontendConsoleInfoResponse;
 use crate::frontend_types::FrontendNodeListResponse;
+use crate::frontend_types::FrontendServerCreate;
 use crate::frontend_types::FrontendServerListResponse;
 use crate::frontend_types::FrontendSrcAndDest;
 use crate::frontend_types::FrontendUserCreateRequest;
@@ -317,7 +318,7 @@ pub struct NodeWithConn {
     enabled: NodeEnabled,
     nodetype: NodeType,
     k8s_type: K8sType,
-    gameserver: Value,
+    servers: Vec<String>,
     timestamps: NodeTimestamps,
     connection: Option<Arc<ConnectionHandler>>
 }
@@ -329,8 +330,8 @@ impl Clone for NodeWithConn {
             nodetype: self.nodetype.clone(),
             status: self.status.clone(),
             enabled: self.enabled.clone(),
-            gameserver: self.gameserver.clone(),
             k8s_type: self.k8s_type.clone(),
+            servers: self.servers.clone(),
             connection: self.connection.clone(),
             timestamps: NodeTimestamps::default(),
         }
@@ -347,6 +348,7 @@ enum MetadataTypes {
         providertype: String,
         location: String,
         sandbox: bool,
+        create: bool,
         server_metadata: Option<ServerMetadata>,
     },
     Filter(Filters),
@@ -794,12 +796,24 @@ async fn establish_connection(
     let server_name_request = ServernameRequest { ip: url.clone() };
     let mut state: AppState = (*arc_state.load_full()).clone();
     let name = server_name_request.custom_node_transport(&state, &handler).await.unwrap();
-    let node = NodeWithConn { 
-        name, 
-        ip: url,  
+
+    let node_with_connection = NodeWithConn { 
+        name: name.clone(), 
+        ip: url.clone(),  
         connection: Some(Arc::new(handler)),
         ..Default::default()
     };
+
+
+    if state.database.get_from_nodes_database(&name).await?.is_none(){
+        let node = Node {
+            nodename: name,
+            ip: url,
+            nodetype: NodeType::Inbuilt,
+            ..Default::default()
+        };
+        state.database.create_nodes_in_db(ModifyElementData { element: Element::Node(node), jwt: "".to_string(), require_auth: false }).await?;
+    }
 
     // let (client_option, database) = {
     //         let state = arc_state.load();
@@ -861,7 +875,7 @@ async fn establish_connection(
     //     NodeType::Custom(None)
     // };
 
-    state.current_node = Some(node);
+    state.current_node = Some(node_with_connection);
     arc_state.store(Arc::new(state.clone()));
 
     Ok(())
@@ -1329,7 +1343,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         });
         // This will make sure that the results of the initial connections attempt to build a docker image, or create a k8s deployment succeeded
         // and it will log the result, will if its an error. An error not logging here does not mean the initial connection went fine
-        // NOTE: we no longer await the handle here — the connection task runs in the background so axum::serve can start immediately
+        // NOTE: we no longer await the handle here, the connection task runs in the background so axum::serve can start immediately
     }
 
     let addr: SocketAddr = config_local_url.parse().unwrap();
@@ -1758,7 +1772,8 @@ async fn fetch_current_node(
         node_enabled: NodeEnabled::Unknown,
         nodetype: current_node.nodetype.clone(),
         k8s_type: current_node.k8s_type.clone(),
-        timestamps: NodeTimestamps::default()
+        timestamps: NodeTimestamps::default(),
+        servers: Vec::new(),
     }))
 
     // let option_node = state
@@ -2863,6 +2878,8 @@ async fn delete_node(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 }
+
+// TODO: make it so custom requires an ip?
 async fn add_node(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     auth_session: AuthSession,
@@ -2913,6 +2930,40 @@ async fn delete_server(
         delete_server_files: _,
     } = request.metadata.clone()
     {
+        let Ok(Some(server)) = state.database.get_from_nodes_database(&delete_server_name).await else {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR)
+        };
+
+        match state.database.get_from_nodes_database(&server.nodename).await {
+            Ok(Some(node)) => {
+                let mut updated_servers = node.servers.clone();
+                updated_servers.retain(|db_server| *db_server != delete_server_name);
+
+                if let Err(e) = state.database.edit_node_in_db(ModifyElementData { 
+                        element: Element::Node(Node {
+                            nodename: node.nodename.clone(),
+                            ip: node.ip.clone(),
+                            node_enabled: node.node_enabled.clone(),
+                            nodetype: node.nodetype.clone(),
+                            servers: updated_servers,
+                            timestamps: node.timestamps.clone(),
+                            k8s_type: node.k8s_type.clone(),
+                        }), 
+                        jwt: "".to_string(), 
+                        require_auth: false
+                    }
+                ).await {
+                    println!("{:#?}", e);
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            },
+            Ok(None) => {},
+            Err(e) => {
+                println!("{:#?}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
         let res = state
             .database
             .remove_server_in_db(delete_server_name)
@@ -3002,33 +3053,26 @@ async fn add_server(
     session: tower_sessions::Session,
     auth_session: AuthSession,
     headers: HeaderMap,
-    Json(request): Json<ModifyElementData>,
+    Json(request): Json<FrontendServerCreate>,
 ) -> impl IntoResponse {
-    let mut state = arc_state.load();
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let server = match &request.element {
-        Element::Server(s) => s.clone(),
-        _ => return Ok(StatusCode::BAD_REQUEST),
-    };
-
     if let Ok(settings) = state.database.get_settings().await {
-        if settings.disable_custom_servers && server.provider == "custom" {
+        if settings.disable_custom_servers && request.common.provider == "custom" {
             return Err(StatusCode::UNAUTHORIZED);
         }
     } else {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    
-
     let exists = match state
         .database
-        .get_from_servers_database(&server.servername)
+        .get_from_servers_database(&request.common.servername)
         .await
     {
         Ok(result) => result.is_some(),
@@ -3042,7 +3086,50 @@ async fn add_server(
         return Err(StatusCode::CONFLICT);
     }
 
-    if let Err(e) = state.database.create_server_in_db(request).await {
+    if let Some(node) = &state.current_node {
+        let db_node = match state.database.get_from_nodes_database(&node.name).await {
+            Ok(Some(node)) => node,
+            Ok(None) => {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            Err(e) => {
+                println!("{:#?}", e);
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+        };
+        
+        let mut updated_servers = db_node.servers.clone();
+        updated_servers.push(request.common.servername.clone());
+
+        if let Err(e) = state.database.edit_node_in_db(ModifyElementData { 
+                element: Element::Node(Node {
+                    nodename: node.name.clone(),
+                    ip: db_node.ip.clone(),
+                    node_enabled: db_node.node_enabled.clone(),
+                    nodetype: db_node.nodetype.clone(),
+                    servers: updated_servers,
+                    timestamps: db_node.timestamps.clone(),
+                    k8s_type: db_node.k8s_type.clone(),
+                }), 
+                jwt: "".to_string(), 
+                require_auth: false
+            }
+        ).await {
+            println!("{:#?}", e);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    if let Err(e) = state.database.create_server_in_db(Server {
+        servername: request.common.servername.clone(),
+        provider: request.common.provider.clone(),
+        providertype: request.common.providertype.clone(),
+        location: request.common.location.clone(),
+        sandbox: request.common.sandbox.clone(),
+        created: false,
+        node: request.common.node.clone(),
+        server_metadata: request.common.server_metadata.clone(),
+    }).await {
         println!("{:#?}", e);
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
@@ -3052,59 +3139,32 @@ async fn add_server(
         .get_settings()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let sandbox = {
-        if settings.force_sandbox == true {
-            true
-        } else {
-            server.sandbox.clone()
-        }
-    };
-    let server_process_lock = ensure_server_process_from_servername(&state, server.servername.clone())
+
+    let server_process_lock = ensure_server_process_from_servername(&state, request.common.servername.clone())
         .await;
     let server_process = (*server_process_lock.load_full()).clone();
 
-    let _ = set_process_for_user(session, server.servername.clone(), &state).await;
+    let _ = set_process_for_user(session, request.common.servername.clone(), &state).await;
 
     let mut create_server_request = CreateServerRequest {
-        metadata: MetadataTypes::Server {
-            servername: server.servername.clone(),
-            provider: server.provider.clone(),
-            providertype: server.providertype.clone(),
-            location: server.location.clone(),
-            sandbox,
-            server_metadata: server.server_metadata.clone(),
-        },
-        interface: server_process.console_interface.clone()
+        interface: server_process.console_interface.clone(),
+        details: request.common.clone(),
     };
     server_process_lock.store(Arc::new(server_process));
-    if let Ok(interface) = create_server_request
+    if let Err(err) = create_server_request
         .stream_transport(arc_state.clone())
         .await
     {
-        
+        eprintln!("{:#?}", err);
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     };
+    
     let set_server_request = SetServerRequest {
-        metadata: MetadataTypes::Server {
-            servername: server.servername.clone(),
-            provider: server.provider.clone(),
-            providertype: server.providertype.clone(),
-            location: server.location.clone(),
-            sandbox,
-            server_metadata: server.server_metadata.clone(),
-        },
+        servername: request.common.servername
     };
     let _ = set_server_request.node_transport(&state).await;
 
-    let server_data_request = ServerDataRequest {
-        metadata: MetadataTypes::Server {
-            servername: server.servername.clone(),
-            provider: server.provider.clone(),
-            providertype: server.providertype.clone(),
-            location: server.location.clone(),
-            sandbox,
-            server_metadata: server.server_metadata.clone(),
-        },
-    };
+    let server_data_request = ServerDataRequest {};
     let _ = server_data_request.node_transport(&state).await;
 
     Ok(StatusCode::OK)
@@ -3476,14 +3536,7 @@ async fn set_server(
         
         let mut state = arc_state.load();
         let set_server_request = SetServerRequest {
-            metadata: MetadataTypes::Server {
-                servername: retrieved_server.servername.clone(),
-                provider: retrieved_server.provider,
-                providertype: retrieved_server.providertype,
-                location: retrieved_server.location,
-                sandbox: retrieved_server.sandbox,
-                server_metadata: retrieved_server.server_metadata,
-            },
+            servername: retrieved_server.servername.clone()
         };
         let _ = set_server_request.node_transport(&mut state).await;
 
@@ -3826,6 +3879,7 @@ async fn get_nodes(
             nodetype: node_and_tcp.nodetype,
             k8s_type: node_and_tcp.k8s_type,
             timestamps: node_and_tcp.timestamps,
+            servers: node_and_tcp.servers,
         })
         .collect();
 
@@ -4461,6 +4515,7 @@ mod tests {
                         node_enabled: NodeEnabled::Unknown,
                         nodetype: NodeType::Custom(None),
                         k8s_type: K8sType::Unknown,
+                        servers: Vec::new(),
                         timestamps: NodeTimestamps::default()
                     }),
                     jwt: "".to_string(),
@@ -4510,28 +4565,18 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let server = ModifyElementData {
-                    element: Element::Server(Server {
+                let server = Server {
                         servername: "test".to_string(),
                         provider: "".to_string(),
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Some(Node {
-                            nodename: "test".to_string(),
-                            ip: "127.0.0.1:8080".to_string(),
-                            node_enabled: NodeEnabled::Unknown,
-                            nodetype: NodeType::Custom(None),
-                            k8s_type: K8sType::Unknown,
-                            timestamps: NodeTimestamps::default()
-                        }),
+                        created: false,
+                        node: "test".to_string(),
                         server_metadata: Some(ServerMetadata::default()),
-                    }),
-                    jwt: "".to_string(),
-                    require_auth: false,
-                };
-
-                let result = database.create_server_in_db(server).await;
+                    };
+                    
+                let result: Result<StatusCode, Box<dyn Error + Send + Sync>> = database.create_server_in_db(server).await;
                 //assert!(result.is_ok());
                 if result.is_err() {
                     assert!(false);
@@ -4547,26 +4592,16 @@ mod tests {
                 let database: Database = create_db_for_tests().await.unwrap();
                 database.clear_db().await.expect("Failed to clear DB");
 
-                let server = ModifyElementData {
-                    element: Element::Server(Server {
+                let server = Server {
                         servername: "".to_string(),
                         provider: "".to_string(),
                         providertype: "".to_string(),
                         location: "test".to_string(),
                         sandbox: false,
-                        node: Some(Node {
-                            nodename: "test".to_string(),
-                            ip: "127.0.0.1:8080".to_string(),
-                            node_enabled: NodeEnabled::Unknown,
-                            nodetype: NodeType::Custom(None),
-                            k8s_type: K8sType::Unknown,
-                            timestamps: NodeTimestamps::default()
-                        }),
+                        created: false,
+                        node: "test".to_owned(),
                         server_metadata: Some(ServerMetadata::default()),
-                    }),
-                    jwt: "".to_string(),
-                    require_auth: false,
-                };
+                    };
 
                 let result = database.create_server_in_db(server).await;
                 assert!(result.is_err());

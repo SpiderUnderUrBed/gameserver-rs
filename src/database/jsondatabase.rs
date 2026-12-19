@@ -227,25 +227,30 @@ impl ServerDatabase for Database {
         let database = self.get_database().await?;
         Ok(database.servers.iter().find(|server| server.servername == servername).cloned())  
     }
-    async fn create_server_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::Server(Server {servername, provider, providertype, location, node, sandbox, server_metadata }) = element.element {
-            if servername.is_empty(){
-                return Err("Need to have specified a server name".into());
-            }
-            let mut database = self.get_database().await?;
-    
-            if database.servers.iter().any(|server| server.servername == servername){
-                return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
-            } else {
-                let server = Server { servername, provider, providertype, location, node, sandbox, server_metadata };
-                database.servers.push(server.clone());
-            }
-        
-            let _ = self.write_database(database).await;  
-            Ok(StatusCode::CREATED)
-        } else {
-            Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)))
+    async fn create_server_in_db(&self, server: Server) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
+        if server.servername.is_empty(){
+            return Err("Need to have specified a server name".into());
         }
+        let mut database = self.get_database().await?;
+
+        if database.servers.iter().any(|db_server| db_server.servername == server.servername){
+            return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
+        } else {
+            let server = Server { 
+                servername: server.servername, 
+                provider: server.provider, 
+                providertype: server.providertype, 
+                location: server.location, 
+                node: server.node, 
+                sandbox: server.sandbox, 
+                server_metadata: server.server_metadata, 
+                created: server.created, 
+            };
+            database.servers.push(server.clone());
+        }
+    
+        let _ = self.write_database(database).await;  
+        Ok(StatusCode::CREATED)
     }
     async fn simple_remove_server_in_db(&self, servername: String) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
         let mut database = self.get_database().await?;
@@ -262,7 +267,7 @@ impl ServerDatabase for Database {
         Ok(StatusCode::CREATED)
     }
     async fn edit_server_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::Server(Server {servername, provider, providertype, location, node, sandbox, server_metadata }) = element.element {
+        if let Element::Server(Server {servername, provider, providertype, location, node, sandbox, server_metadata, created }) = element.element {
             let mut database = self.get_database().await?;
             if let Some(db_server) = database.servers.iter_mut().find(|db_server| db_server.servername == servername) {
                 db_server.provider = provider;
@@ -365,13 +370,13 @@ impl NodesDatabase for Database {
         Ok(database.nodes.iter().find(|node| node.nodename == nodename).cloned())
     }
     async fn create_nodes_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        if let Element::Node(Node { nodename, ip, nodetype, node_enabled, k8s_type, timestamps }) = element.element {
+        if let Element::Node(Node { nodename, ip, nodetype, node_enabled, k8s_type, timestamps, servers }) = element.element {
             let mut database = self.get_database().await?;
     
-            if database.nodes.iter().any(|node| node.nodename == nodename) || (matches!(nodetype, NodeType::Custom(_)) && ip.is_empty()){
+            if database.nodes.iter().any(|node| node.nodename == nodename){
                 return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
             } else {
-                let final_node = Node {nodename,ip,nodetype, node_enabled, k8s_type, timestamps };
+                let final_node = Node {nodename,ip,nodetype, node_enabled, k8s_type, timestamps, servers };
                 database.nodes.push(final_node.clone());
             }
         
@@ -387,8 +392,23 @@ impl NodesDatabase for Database {
         let _ = self.write_database(database).await;
         Ok(StatusCode::CREATED)
     }
-    async fn edit_node_in_db(&self, node: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
-        todo!()
+    async fn edit_node_in_db(&self, element: ModifyElementData) -> Result<StatusCode, Box<dyn Error + Send + Sync>> {
+        if let Element::Node(Node { nodename, ip, nodetype, node_enabled, k8s_type, timestamps, servers }) = element.element {
+            let database = self.get_database().await?;
+    
+            if let Some(mut node) = database.nodes.iter().find(|node| node.nodename == nodename){
+                node = &Node {
+                    nodename,ip,nodetype, node_enabled, k8s_type, timestamps, servers
+                };
+            } else {
+                return Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)));
+            }
+        
+            let _ = self.write_database(database).await;  
+            Ok(StatusCode::CREATED)
+        } else {
+            Err(Box::new(DatabaseError::StatusCode(StatusCode::INTERNAL_SERVER_ERROR)))
+        }
     }
 }
 

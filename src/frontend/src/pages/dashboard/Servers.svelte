@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount } from 'svelte';
     import { serversStore, type Server } from '../../lib/stores/serversStore.svelte';
+    import { nodesStore } from '../../lib/stores/nodesStore.svelte'
 
     let addDialog: HTMLDialogElement;
     let deleteDialog: HTMLDialogElement;
@@ -11,6 +12,7 @@
     let newProvidertype = $state('');
     let newLocation = $state('');
     let newSandbox = $state(false);
+    let createServer = $state(true);
     let deleteServername = $state('');
 
     onMount(() => {
@@ -24,16 +26,29 @@
     }
 
     async function handleAdd(event: SubmitEvent) {
+        const form = event.target as HTMLFormElement;
+
         try {
             if ((<HTMLButtonElement | null>event.submitter)?.value !== 'cancel') {
-                await serversStore.addServer(newServername, newProvider, newProvidertype, newLocation, newSandbox);
+                const node = await nodesStore.getCurrentNode();
+                await serversStore.addServer(
+                    newServername,
+                    newProvider,
+                    newProvidertype,
+                    newLocation,
+                    newSandbox,
+                    createServer,
+                    node?.nodename as string
+                );
             }
+        } catch (e) {
+            console.error('add server failed:', e);
         } finally {
-            (<HTMLFormElement>event.target).reset();
+            form.reset();
             newSandbox = false;
         }
     }
-
+    
     async function handleDelete(event: SubmitEvent) {
         if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
         if (selectedServer) {
@@ -125,7 +140,12 @@
 
             <label class="label cursor-pointer justify-start gap-3 mt-2">
                 <input type="checkbox" class="checkbox" bind:checked={newSandbox} />
-                <span>Sandbox mode</span>
+                <span>Enable sandbox?</span>
+            </label>
+
+            <label class="label cursor-pointer justify-start gap-3 mt-2">
+                <input type="checkbox" class="checkbox" bind:checked={createServer} />
+                <span>Auto create?</span>
             </label>
 
             <div class="modal-action">

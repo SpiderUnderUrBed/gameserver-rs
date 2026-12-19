@@ -30,8 +30,18 @@ message DeleteServerRequest {
   MetadataTypes metadata = 1;
 }
 
+message ServerMetadata {
+  string start_keyword = 1;
+  string stop_keyword = 2;
+}
+
 message CreateServerRequest {
-  MetadataTypes metadata = 1;
+  string servername = 1;
+  string provider = 2;
+  string providertype = 3;
+  string location = 4;
+  bool create = 5;
+  ServerMetadata server_metadata = 6;
 }
 
 message StartServerRequest {}
@@ -49,10 +59,7 @@ message ServerMessage {
 }
 
 message SetServerRequest {
-  string message = 1;
-  string type = 2;
-  MetadataTypes metadata = 3;
-  string authcode = 4;
+  string servername = 1;
 }
 
 message MigrateRequest {

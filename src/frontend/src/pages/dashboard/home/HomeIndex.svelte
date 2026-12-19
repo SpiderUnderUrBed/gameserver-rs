@@ -15,6 +15,7 @@
 	import * as v from 'valibot';
 	import { parse } from 'svelte/compiler';
 	import { userStore, type UserSettings } from '../../../lib/stores/usersStore.svelte';
+	import { nodesStore } from '../../../lib/stores/nodesStore.svelte';
 
 	let store = new SettingsStore();
 	let settings = $state<Settings | undefined>({
@@ -82,6 +83,7 @@
 	let serverLocation = $state('');
 	let serverProvider = $state('minecraft');
 	let serverSandbox = $state(true);
+	let serverCreate = $state(true);
 	let deleteServerFiles = $state(false);
 
 	let nodes: NodeData[] = $state([]);
@@ -114,16 +116,22 @@
 
 	const submitCreateServer = async (event: SubmitEvent) => {
 		if ((<HTMLButtonElement | null>event.submitter)?.value !== 'cancel') {
-			await serverConsole.createDefaultServer(
-				serverName,
-				serverProvider,
-				'', // server type: missing
-				serverLocation,
-				serverSandbox
-			);
+			nodesStore.getCurrentNode().then(async (node) => {
+				await serverConsole.createDefaultServer(
+					serverName,
+					serverProvider,
+					'', // server type: missing
+					serverLocation,
+					serverSandbox,
+					serverCreate,
+					node?.nodename as string
+				);
+			}).finally(() => {
+				(<HTMLFormElement>event.target).reset();
+			});
 		}
 		fetchServers();
-		(<HTMLFormElement>event.target).reset();
+		
 	};
 	const configureServer = async (event: SubmitEvent) => {
 		if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
@@ -356,6 +364,10 @@
 
 			<label class="label mt-4">
 				<input type="checkbox" class="checkbox" bind:checked={serverSandbox} /> Enable sandbox?
+			</label>
+
+			<label class="label mt-4">
+				<input type="checkbox" class="checkbox" bind:checked={serverCreate} /> Auto create?
 			</label>
 		</div>
 

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 //#[cfg(feature = "grpc_experimental")]
 use crate::{
-    GetState, IncomingMessage, IncomingMessageWithMetadata, MessagePayload, SimpleMessage, Status,
+    GetState, IncomingMessage, IncomingMessageWithMetadata, MessagePayload, SimpleMessage, Status, database::databasespec::ServerMetadata,
 };
 
 use flatten_safe_macro::flatten_safe;
@@ -116,11 +116,12 @@ pub struct DeleteServerRequest {
     pub common: IncomingMessageWithMetadata,
 }
 
-#[flatten_safe(tag_value = "set_server")]
-#[derive(Serialize, Clone)]
+// #[flatten_safe(tag_value = "set_server")]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct SetServerRequest {
-    #[flatten]
-    pub common: IncomingMessageWithMetadata,
+    // #[flatten]
+    // pub common: IncomingMessageWithMetadata,
+    pub servername: String
 }
 #[flatten_safe(tag_value = "set_filter")]
 #[derive(Serialize, Clone)]
@@ -177,12 +178,19 @@ pub struct ServerStateResponse {
 }
 
 
-#[flatten_safe(tag_value = "create_server")]
-#[derive(Serialize, Clone)]
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct CreateServerRequest {
-    #[flatten]
-    pub common: IncomingMessageWithMetadata,
+    pub servername: String,
+    pub provider: String,
+    pub providertype: String,
+    pub location: String,
+    pub sandbox: bool,
+    pub create: bool,
+    pub node: String,
+    pub server_metadata: Option<ServerMetadata>,
 }
+
 
 #[flatten_safe(tag_value = "connect_server")]
 #[derive(Serialize, Clone)]

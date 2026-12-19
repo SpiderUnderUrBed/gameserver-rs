@@ -69,7 +69,7 @@ impl KubeLocalRequest for ListNodeInfoRequest {
                         enabled: NodeEnabled::Unknown,
                         nodetype: NodeType::Unknown,
                         k8s_type: node.k8s_type.clone().into(),
-                        gameserver: Value::String(node.gameserver.clone()),
+                        servers: Vec::new(),
                         ..Default::default()
                     })
                     .collect();

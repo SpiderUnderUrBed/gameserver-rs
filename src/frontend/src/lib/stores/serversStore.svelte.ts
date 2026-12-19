@@ -31,26 +31,21 @@ export class ServersStore {
 		providertype: string,
 		location: string,
 		sandbox: boolean,
-		authcode: string = '0'
+		create: boolean,
+		node: string,
 	) {
 		this.error = null;
 		try {
-			let node = await httpClient.get(`/api/getcurrentnode`, {});
 			await httpClient.post('/api/addserver', {
 				json: {
-					element: {
-						kind: "Server",
-						data: {
-							servername,
-							provider,
-							providertype,
-							location,
-							node,
-							sandbox
-						}
-					},
-					jwt: authcode,
-					require_auth: false,
+					servername,
+					provider,
+					providertype,
+					location,
+					node,
+					sandbox,
+					create,
+					server_metadata: null
 				}
 			});
 			await this.fetchServers();

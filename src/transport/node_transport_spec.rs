@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{AppState, MetadataTypes, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
+use crate::{AppState, ServerMetadata, MetadataTypes, transport::node_transport::{ConnectionHandler, ConsoleInterface}};
 use crate::Filters;
 pub struct ServernameRequest {
     pub ip: String,
@@ -14,8 +14,21 @@ pub struct DeleteServerRequest {
     pub metadata: MetadataTypes,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct CreateServer {
+    pub servername: String,
+    pub provider: String,
+    pub providertype: String,
+    pub location: String,
+    pub sandbox: bool,
+    pub create: bool,
+    pub node: String,
+    pub server_metadata: Option<ServerMetadata>,
+}
+
 pub struct CreateServerRequest {
-    pub metadata: MetadataTypes,
+    // pub metadata: MetadataTypes,
+    pub details: CreateServer,
     pub(crate) interface: ConsoleInterface
 }
 
@@ -74,13 +87,12 @@ pub struct OperationRequest {
 }
 
 
-
+#[derive(Serialize)]
 pub struct SetServerRequest {
-    pub(crate) metadata: MetadataTypes,
+    pub servername: String
 }
 
 pub struct ServerDataRequest {
-    pub(crate) metadata: MetadataTypes,
 }
 
 pub struct FilterRequest {

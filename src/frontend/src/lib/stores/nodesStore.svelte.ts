@@ -3,6 +3,12 @@ import { httpClient } from '../utils/http';
 export interface Node {
 	nodename: string;
 }
+type NodeData = {
+	nodename: string;
+	ip: string;
+	nodetype?: string;
+	nodestatus?: { kind: string; data: unknown };
+};
 
 export class NodesStore {
 	public nodes = $state<Node[]>([]);
@@ -22,6 +28,15 @@ export class NodesStore {
 			console.error(err);
 		} finally {
 			this.loading = false;
+		}
+	}
+
+	public async getCurrentNode() : Promise<Node | undefined> {
+		try {
+			const resp = await httpClient.get(`/api/getcurrentnode`).json<NodeData>();
+			return resp;
+		} catch (err) {
+			return undefined;
 		}
 	}
 	

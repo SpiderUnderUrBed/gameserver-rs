@@ -93,9 +93,9 @@ export class ServerConsoleState {
 		try {
 			const response = await httpClient
 				.get('/api/servers')
-				.json<{ list?: { data: ServerData[] } }>();
+				.json<{ list?: ServerData[] }>();
 
-			this.servers = response.list?.data ?? [];
+			this.servers = response.list ?? [];
 			return this.servers;
 		} catch (e) {
 			console.error(e);
@@ -450,26 +450,21 @@ export class ServerConsoleState {
 		providertype: string,
 		location: string,
 		sandbox: boolean,
-		authcode: string = '0'
+		create: boolean,
+		node: string
 	) {
 		try {
-			const node = await httpClient.get<GetCurrentNodeResponse>(`/api/getcurrentnode`, {}).json();
+			console.log(servername);
 			await httpClient
 				.post(`/api/addserver`, {
 					json: {
-						element: {
-							kind: 'Server',
-							data: {
-								servername,
-								provider,
-								providertype,
-								location,
-								node,
-								sandbox
-							}
-						},
-						jwt: authcode,
-						require_auth: false
+						servername,
+						provider,
+						providertype,
+						location,
+						node,
+						create,
+						sandbox,
 					}
 				})
 				.json();
