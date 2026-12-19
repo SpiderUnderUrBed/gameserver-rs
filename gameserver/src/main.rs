@@ -1554,7 +1554,7 @@ async fn spawn_request_loop(
                                     let _ = out_tx.send(response).await;
                                     continue;
                                 }
-                                Err(e) => println!("could not match request: {e}"),
+                                Err(_) => {},
                             }
                         } else {
                             match serde_json::from_value::<Box<dyn RequestStreamExecutable>>(
@@ -1584,26 +1584,11 @@ async fn spawn_request_loop(
                                     }
                                 }
                                 Err(_) => {
-                                    println!("could not match request");
                                 },
                             }
                         }
-                    } else {
-                        match FileOperations::from_tagged_request_value(json_value.clone()){
-                            Ok(request) => {
-                                if let Ok(bytes) = request.execute_bytes() {
-                                    if let Err(e) = out_tx.send(bytes).await {
-                                        println!("Got error with file request {}", e);
-                                    }
-                                } else {
-                                    println!("Error with the file operation");
-                                };
-                            },
-                            Err(_)  => {
-                                println!("could not match request");
-                            }
-                        }
-                    }
+                    } 
+
 
                     match serde_json::from_value::<Structural<dyn RequestByteExecutable>>(
                         json_value.clone(),
@@ -1615,8 +1600,7 @@ async fn spawn_request_loop(
                             let _ = out_tx.send(response).await;
                             continue;
                         }
-                        Err(e) => {
-                            
+                        Err(_) => {
                         },
                     }
                    match serde_json::from_value::<Structural<dyn RequestStreamExecutable>>(
@@ -1645,9 +1629,26 @@ async fn spawn_request_loop(
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
                         },
                     }
+
+                    match FileOperations::from_tagged_request_value(json_value.clone()){
+                        Ok(request) => {
+                            if let Ok(bytes) = request.execute_bytes() {
+                                if let Err(e) = out_tx.send(bytes).await {
+                                    println!("Got error with file request {}", e);
+                                }
+                                continue;
+                            } else {
+                                println!("Error with the file operation");
+                            };
+                        },
+                        Err(_)  => {
+                        }
+                    }
+
+                    println!("could not match request");
                 }
  
                 conn_handler.end_clean_hook().await;

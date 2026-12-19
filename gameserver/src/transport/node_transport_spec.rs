@@ -118,6 +118,7 @@ pub struct DeleteServerRequest {
 
 // #[flatten_safe(tag_value = "set_server")]
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SetServerRequest {
     // #[flatten]
     // pub common: IncomingMessageWithMetadata,
@@ -180,6 +181,7 @@ pub struct ServerStateResponse {
 
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct CreateServerRequest {
     pub servername: String,
     pub provider: String,
