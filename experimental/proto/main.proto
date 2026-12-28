@@ -12,6 +12,15 @@ enum Status {
   Unhealthy = 4;
 }
 
+enum Stage {
+  None = 0;
+  PreHook = 1;
+  Install = 2;
+  PostHook = 3;
+  Created = 4;
+  Start = 5;
+}
+
 message MetadataTypes {
   string kind = 1;
   string data = 2;
@@ -58,6 +67,8 @@ message ServerMessage {
   string servername = 5;
 }
 
+message InitServerRequest {}
+
 message SetServerRequest {
   string servername = 1;
 }
@@ -102,9 +113,8 @@ message FileOperationResponse {
 message CreateServerResponse {}
 message DeleteServerResponse {}
 message ServerStateResponse {
-  string type = 1;
-  Status message = 2;
-  string authcode = 3;
+  Stage stage = 1;
+  Status status = 2;
 }
 message ServerNameResponse {
   string type = 1;
@@ -115,6 +125,7 @@ message SetServerResponse {}
 message StartServerResponse {}
 message StopServerResponse {}
 message ConnectServerResponse {}
+message InitServerResponse {}
 
 message DownloadRequest {
   string location = 1;
@@ -170,6 +181,7 @@ service ServerManage {
   rpc Data(ServerDataRequest) returns (ServerDataResponse);
   rpc State(ServerStateRequest) returns (ServerStateResponse);
   rpc StateUpdates(ServerStateRequest) returns (stream ServerStateResponse);
+  rpc Init(InitServerRequest) returns (InitServerResponse);
   rpc Set(SetServerRequest) returns (SetServerResponse);
 }
 service NodeManage {

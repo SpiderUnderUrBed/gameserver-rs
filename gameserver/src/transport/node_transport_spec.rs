@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 //#[cfg(feature = "grpc_experimental")]
 use crate::{
-    GetState, IncomingMessage, IncomingMessageWithMetadata, MessagePayload, SimpleMessage, Status, database::databasespec::ServerMetadata,
+    GetState, IncomingMessage, IncomingMessageWithMetadata, MessagePayload, SimpleMessage, Stage, Status, database::databasespec::ServerMetadata,
 };
 
 use flatten_safe_macro::flatten_safe;
@@ -173,9 +173,8 @@ pub struct ServerNameResponse {
 // #[register_output]
 #[derive(Serialize, Clone, Debug, Deserialize)]
 pub struct ServerStateResponse {
-    pub r#type: String,
-    pub message: Status,
-    pub authcode: String,
+    pub stage: Stage,
+    pub status: Status,
 }
 
 
@@ -193,6 +192,13 @@ pub struct CreateServerRequest {
     pub server_metadata: Option<ServerMetadata>,
 }
 
+
+#[flatten_safe(tag_value = "init_server")]
+#[derive(Serialize, Clone)]
+pub struct InitServerRequest {
+    #[flatten]
+    pub common: IncomingMessage,
+}
 
 #[flatten_safe(tag_value = "connect_server")]
 #[derive(Serialize, Clone)]

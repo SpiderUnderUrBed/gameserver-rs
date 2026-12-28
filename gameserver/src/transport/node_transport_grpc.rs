@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use tonic::Streaming;
 
+use crate::Status;
 use crate::connect_server_handler;
 use crate::create_server_handler;
 use crate::start_server_handler;
@@ -341,7 +342,6 @@ impl ServerManage for Connection {
             servername: request.get_ref().servername.clone().into()
         };
 
-        
         set_server_handler(&self.state.clone(), server_set_request, "unknown".into()).await;
 
         Ok(tonic::Response::new(SetServerResponse {}))
@@ -367,6 +367,13 @@ impl ServerManage for Connection {
         //                         .map_err(|_| tonic::Status::internal("Error getting the server state"))?;
 
         // Ok(tonic::Response::new(state_response.into()))
+        todo!()
+    }
+
+    async fn init(
+        &self,
+        request: tonic::Request<proto::InitServerRequest>,
+    ) -> std::result::Result<tonic::Response<proto::InitServerResponse>, tonic::Status> {
         todo!()
     }
 }
@@ -624,19 +631,25 @@ impl Into<ConsoleRequest> for proto::ServerMessage {
 impl Into<proto::ServerStateResponse> for ServerStateResponse {
     fn into(self) -> proto::ServerStateResponse {
         proto::ServerStateResponse {
-            r#type: "command".into(),
-            message: match self.message {
-                crate::Status::Unknown => 2,
-                crate::Status::Up => 1,
-                crate::Status::Healthy => 3,
-                crate::Status::Down => 0,
-                crate::Status::Unhealthy => 4,
+            stage: match self.stage {
+                crate::Stage::None => 0,
+                crate::Stage::PreHook => 1,
+                crate::Stage::Install => 2,
+                crate::Stage::PostHook => 3,
+                crate::Stage::Created => 4,
+                crate::Stage::Start => 5,
             },
-            authcode: "0".into(),
-            // message: Some(self.message.into()),
+            status: match self.status {
+                Status::Unknown => 2,
+                Status::Up => 1,
+                Status::Healthy => 3,
+                Status::Down => 0,
+                Status::Unhealthy => 4,
+            },
         }
     }
 }
+
 impl Into<proto::ServerDataResponse> for ServerDataResponse {
     fn into(self) -> proto::ServerDataResponse {
         proto::ServerDataResponse {

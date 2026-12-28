@@ -8,8 +8,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::RwLock;
 
-use crate::transport::node_transport_spec::{ConnectServerRequest, CpRequest, MvRequest, ServerStateUpdatesRequest, UnzipRequest, ZipRequest};
-use crate::{AppState, ErrorResponse, StreamResponse, connect_server_handler, create_server_handler, server_state_updates_handler, start_server_handler};
+use crate::transport::node_transport_spec::{ConnectServerRequest, CpRequest, InitServerRequest, MvRequest, ServerStateUpdatesRequest, UnzipRequest, ZipRequest};
+use crate::{AppState, ErrorResponse, StreamResponse, connect_server_handler, create_server_handler, init_server_handler, server_state_updates_handler, start_server_handler};
 use async_trait::async_trait;
 use general_networked_filesystem::core::chain::ChainBuilder;
 use general_networked_filesystem::core::{
@@ -309,17 +309,7 @@ impl ConnectionHandler {
         &mut self.read_buf
     }
 
-    pub async fn start_clean_hook(&mut self) {
-        self.remove_current_segment_or_clear().await;
-    }
-    pub async fn end_clean_hook(&mut self) {
-        self.remove_current_segment_or_clear().await;
-    }
-    pub async fn remove_current_segment_or_clear(&mut self) {
-        if !self.segments.is_empty() {
-            let _ = self.segments.remove(0);
-        }
-    }
+
     fn remove_segment_or_clear(&mut self, position: usize) {
         if position < self.inner().len() {
             self.inner().drain(..position + 1);
@@ -394,7 +384,6 @@ impl ConnectionHandler {
             }
         };
 
-        self.remove_current_segment_or_clear().await;
         Ok(line)
     }
     pub async fn append_bytes(&mut self, bytes: Vec<u8>) {
@@ -511,6 +500,15 @@ impl RequestByteExecutable for SetFilterRequest {
 impl RequestByteExecutable for SetServerRequest {
     async fn execute(&self, state: Arc<AppState>, addr: String) -> Vec<u8> {
         serde_json::to_vec(&set_server_handler(&state, self.clone(), addr).await).unwrap()
+    }
+}
+
+#[async_trait]
+#[typetag::serde(name = "init_server")]
+#[dyn_structural::register]
+impl RequestByteExecutable for InitServerRequest {
+    async fn execute(&self, state: Arc<AppState>, addr: String) -> Vec<u8> {
+        serde_json::to_vec(&init_server_handler(&state, self.clone(), addr).await).unwrap()
     }
 }
 

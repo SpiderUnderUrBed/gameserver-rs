@@ -1,7 +1,7 @@
 use crate::transport::node_transport::proto::{DownloadRequest, FileChunk};
 use crate::transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StopServerRequest, StreamTransportable};
 use crate::transport::node_transport_spec::RemoteFile;
-use crate::{AuthTcpMessage, IncomingMessage, NodeWithConn, StreamResult, UserClient};
+use crate::{AuthTcpMessage, IncomingMessage, NodeWithConn, ServerStatusInfo, Stage, StreamResult, UserClient};
 use crate::{
     AppState, MessagePayload, MessagePayloadWithMetadata, MetadataTypes, SimpleMessage,
     ServerStatus
@@ -819,11 +819,11 @@ impl NodeTransportable for IntegrationKeyRequest {
 
 //InternalTransportable
 impl NodeTransportable for ServerStateRequest {
-    type Output = ServerStatus;
+    type Output = ServerStatusInfo;
     async fn node_transport(
         &self,
         state: &AppState,
-    ) -> Result<ServerStatus, Box<dyn Error + Send + Sync>> {
+    ) -> Result<ServerStatusInfo, Box<dyn Error + Send + Sync>> {
         let Some(ref current_node) = state.current_node else {
             return Err("No current node".into());
         };
@@ -843,21 +843,27 @@ impl NodeTransportable for ServerStateRequest {
             .await;
         match result {
             Ok(res) => {
-                let status = match res.get_ref().message.clone() {
-                    0 => ServerStatus::Down,
-                    1 => ServerStatus::Up,
-                    2 => ServerStatus::Unknown,
-                    3 => ServerStatus::Healthy,
-                    4 => ServerStatus::Unhealthy,
-                    _ => ServerStatus::Unknown
+                let status = ServerStatusInfo {
+                    status: match res.get_ref().status {
+                        0 => ServerStatus::Down,
+                        1 => ServerStatus::Up,
+                        2 => ServerStatus::Unknown,
+                        3 => ServerStatus::Healthy,
+                        4 => ServerStatus::Unhealthy,
+                        _ => ServerStatus::Unknown
+                    },
+                    stage: match res.get_ref().stage {
+                        0 => Stage::None,
+                        1 => Stage::PreHook,
+                        2 => Stage::Install,
+                        3 => Stage::PostHook,
+                        4 => Stage::Created,
+                        5 => Stage::Start,
+                        _ => Stage::None,
+                    }
                 };
+                
                 Ok(status)
-                // let status_bool: bool = res.get_ref().message.clone().unwrap().message.parse()?;
-                // if status_bool == true {
-                //     Ok(Status::Up)
-                // } else {
-                //     Ok(Status::Down)
-                // }
             }
             Err(e) => Err(Box::new(e)),
         }
@@ -865,7 +871,7 @@ impl NodeTransportable for ServerStateRequest {
 }
 
 impl StreamTransportable for ServerStateRequest {
-    type Output = watch::Receiver<ServerStatus>;
+    type Output = watch::Receiver<ServerStatusInfo>;
 
     async fn stream_transport(
         &mut self,

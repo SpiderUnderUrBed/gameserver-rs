@@ -3,13 +3,13 @@ use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, sink::Unfold, stream};
 use general_networked_filesystem::core::{DirectoryResponse, FileRequest, LsRequest};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt, net::TcpStream, sync::{Mutex, Notify, RwLock, broadcast, mpsc::{self, UnboundedReceiver, UnboundedSender}, watch}, time::{sleep, timeout}
 };
 use tokio_util::sync::CancellationToken;
-use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServer, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
+use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, ServerStatusInfo, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServer, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
 use crate::{
     AuthTcpMessage, ConsoleData, IncomingMessage,
     IntegrationCommands, KubeLocalRequest, LogLine, NodeWithConn,
@@ -23,7 +23,7 @@ use crate::{
     MessagePayloadWithMetadata, MetadataTypes, SimpleMessage, StreamResult,
 };
 use std::{
-    collections::HashMap, error::Error, pin::Pin, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}
+    collections::HashMap, error::Error, fmt::Display, pin::Pin, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}
 };
 use tokio::io::AsyncReadExt;
 use anyhow::anyhow;
@@ -925,7 +925,7 @@ impl NodeTransportable for SetServerRequest {
         if connection_handler.proxy_tx.is_none(){
             return Err("no stream".into());
         }
-        let _ = connection_handler.proxy_tx.clone().unwrap().send(bytes);
+        connection_handler.proxy_tx.clone().unwrap().send(bytes).map_err(|_| "proxy channel closed")?;
         Ok(())
     }
 }
@@ -1069,8 +1069,9 @@ impl NodeTransportable for IntegrationKeyRequest {
 //     pub common: IncomingMessage,
 //     pub state_action: StateActionType
 // }
+
 impl NodeTransportable for ServerStateRequest {
-    type Output = ServerStatus;
+    type Output = ServerStatusInfo;
     async fn node_transport(&self, state: &AppState) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
 
         let Some(ref current_node) = state.current_node else {
@@ -1115,21 +1116,11 @@ impl NodeTransportable for ServerStateRequest {
             tokio::select! {
                 response = proxy_rx.recv() => {
                     if let Some(bytes) = response {
-                        match serde_json::from_slice::<OkResponse>(&bytes) {
-                            Ok(ok_response) => {
-                                if let Some(raw_status) = ok_response.Ok.get("message") {
-                                    match serde_json::from_value::<ServerStatus>(raw_status.clone()) {
-                                        Ok(status) => {
-                                            let mut share_tx = share_tx_guard.lock().await;
-                                            share_tx.remove(&index);
-
-                                            return Ok(status);
-                                        }
-                                        Err(_) => {}
-                                    }
-                                } 
-                            }
-                            Err(_) => {}
+                        match parse_success::<ServerStatusInfo, CommonError>(&bytes) {
+                            Ok(status) => {
+                                return Ok(status)
+                            },
+                            Err(_) => {},
                         }
                     } else {
                         break;
@@ -1149,7 +1140,7 @@ impl NodeTransportable for ServerStateRequest {
 }
 
 impl StreamTransportable for ServerStateRequest {
-    type Output = watch::Receiver<ServerStatus>;
+    type Output = watch::Receiver<ServerStatusInfo>;
 
     async fn stream_transport(
         &mut self,
@@ -1192,17 +1183,14 @@ impl StreamTransportable for ServerStateRequest {
         share_tx.insert(index, tx);
         drop(share_tx);
 
-        let (watch_tx, watch_rx) = watch::channel(ServerStatus::Unknown);
+        let (watch_tx, watch_rx) = watch::channel(ServerStatusInfo::default());
         tokio::spawn(async move {
-            // let mut previous_state: Status;
             while let Some(bytes) = proxy_rx.recv().await {
-                if let Ok(ok_response) = serde_json::from_slice::<OkResponse>(&bytes){
-                    if let Some(raw_status) = ok_response.Ok.get("message"){
-                        
-                        if let Ok(status) = serde_json::from_value::<ServerStatus>(raw_status.clone()){
-                            let _ = watch_tx.send(status);
-                        }
-                    }
+                match parse_success::<ServerStatusInfo, CommonError>(&bytes){
+                    Ok(status_info) => {
+                        let _ = watch_tx.send(status_info);
+                    },
+                    Err(_) => {},
                 }
             }
             let mut share_tx = share_tx_guard.lock().await;
@@ -1213,6 +1201,8 @@ impl StreamTransportable for ServerStateRequest {
         Ok(watch_rx)
     }
 }
+
+
 
 struct PriorityGuard {
     priority: Arc<tokio::sync::Mutex<usize>>,
@@ -1436,5 +1426,46 @@ impl NodeTransportable for FileOperation {
         }
         let _ = connection_handler.proxy_tx.clone().unwrap().send(bytes);
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+enum CommonError {
+    None
+}
+
+impl TryFrom<String> for CommonError {
+    type Error = ();
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Ok(CommonError::None)
+    }
+}
+
+impl Display for CommonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let _ = f.write_str("got an error");
+        Ok(())
+    }
+}
+impl Error for CommonError {
+    
+}
+
+enum ResponseError<E: Error>{
+    Serde(serde_json::Error),
+    Other(E),
+    Any(Box<dyn Error>),
+    NotCorrectResponse
+}
+
+fn parse_success<S: DeserializeOwned, E: Error + TryFrom<String>>(bytes: &[u8]) -> Result<S, ResponseError<E>> {
+    if let Ok(ok_response) = serde_json::from_slice::<OkResponse>(&bytes) {
+        if let Ok(response) = serde_json::from_value::<S>(ok_response.Ok) {
+            return Ok(response)
+        } else {
+            return Err(ResponseError::Any("Could not parse as specific Ok varient".into()))
+        }
+    } else {
+        return Err(ResponseError::Any("Could not parse as anything".into()))
     }
 }

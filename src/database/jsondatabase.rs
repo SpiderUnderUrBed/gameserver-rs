@@ -271,10 +271,11 @@ impl ServerDatabase for Database {
             let mut database = self.get_database().await?;
             if let Some(db_server) = database.servers.iter_mut().find(|db_server| db_server.servername == servername) {
                 db_server.provider = provider;
-                db_server.provider = providertype;
+                db_server.providertype = providertype;
                 db_server.location = location;
                 db_server.node = node;
                 db_server.sandbox = sandbox;
+                db_server.created = created;
                 db_server.server_metadata = server_metadata;
             }
 
@@ -396,8 +397,8 @@ impl NodesDatabase for Database {
         if let Element::Node(Node { nodename, ip, nodetype, node_enabled, k8s_type, timestamps, servers }) = element.element {
             let database = self.get_database().await?;
     
-            if let Some(mut node) = database.nodes.iter().find(|node| node.nodename == nodename){
-                node = &Node {
+            if let Some(ref mut node) = database.nodes.iter().find(|node| node.nodename == nodename){
+                *node = &Node {
                     nodename,ip,nodetype, node_enabled, k8s_type, timestamps, servers
                 };
             } else {

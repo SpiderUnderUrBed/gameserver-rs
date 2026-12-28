@@ -3,9 +3,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt::Debug;
-use std::pin::Pin;
-use std::task::Context;
-use std::task::Poll;
 use std::{net::SocketAddr, path::Path, sync::Arc};
 
 // Axum is the routing framework, and the backbone to this project helping intergrate the backend with the frontend
@@ -473,6 +470,12 @@ impl Into<CommonStatus> for NodeStatus {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub struct ServerStatusInfo {
+    stage: Stage,
+    status: ServerStatus
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
 pub enum ServerStatus {
     Unknown,
     Up,
@@ -481,6 +484,17 @@ pub enum ServerStatus {
     Down,
     // Stopping,
     Unhealthy,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq)]
+pub enum Stage {
+    #[default]
+    None,
+    PreHook,
+    Install,
+    PostHook,
+    Created,
+    Start
 }
 
 impl Into<CommonStatus> for ServerStatus {
@@ -499,7 +513,8 @@ impl Into<CommonStatus> for ServerStatus {
 enum Intention {
     Stopping,
     Netrual,
-    Starting
+    Starting, 
+    Creating
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +557,7 @@ pub struct ServerProcesses {
     rcon_connection: Option<Arc<Mutex<Connection<TcpStream>>>>,
     status_method: watch::Sender<StatusMethod>,
     status: ServerStatus,
+    stage: Stage,
     intention: watch::Sender<Intention>
 }
 
@@ -558,7 +574,6 @@ pub enum ServerCheckEvent {
 // which includes the sender and reciver to the tcp connection for gameserver, the websocket sender (receiver only needs to be managed by its own handler)
 // the base path like if all the routes are prefixed with something like /gameserver-rs which is the default for my testing deployment, and database as its needed frequently
 // for user information and etc
-// #[derive(Default)]
 #[derive(Clone)]
 pub struct AppState {
     additonal_nodes: DashMap<String, NodeWithConn>,
@@ -611,13 +626,14 @@ async fn ensure_admin_user(database: Database) -> Result<(), Box<dyn Error + Sen
     }
     Ok(())
 }
+
+// TODO: consider making this an entire struct with its own internal state management?
 async fn spawn_server_background_tasks(
     arc_state: Arc<ArcSwap<AppState>>,
 ) {
 
     // TODO: consider interrupts instead of polling
     tokio::spawn(async move {
-        // let inner_arc_state = arc_state.clone();
         let server_check_event = arc_state.load().server_check_event.clone();
         let mut server_check_event_rx = server_check_event.subscribe();
         let pending_process_status_events_lock: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -656,10 +672,15 @@ async fn spawn_server_background_tasks(
                                 let server_state_request = ServerStateRequest { 
                                     timeout: true
                                 };
-                                if let Ok(status) = server_state_request.node_transport(&state).await {
-                                    if process_guard.load().status != status {
+                                if let Ok(status_info) = server_state_request.node_transport(&state).await {
+                                    if process_guard.load().status != status_info.status {
                                         let mut updated_process = (*process_guard.load_full()).clone();
-                                        updated_process.status = status;
+                                        updated_process.status = status_info.status;
+                                        process_guard.store(Arc::new(updated_process));
+                                    }  
+                                    if process_guard.load().stage != status_info.stage {
+                                        let mut updated_process = (*process_guard.load_full()).clone();
+                                        updated_process.stage = status_info.stage;
                                         process_guard.store(Arc::new(updated_process));
                                     }
                                 }
@@ -693,6 +714,27 @@ async fn spawn_server_background_tasks(
                                         let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
                                         break 'server_status_task;
                                     } 
+                                } else if matches!(*process.intention.borrow(), Intention::Creating){
+                                    if matches!(process.stage, Stage::Created) || matches!(process.stage, Stage::Start) {
+                                        process.intention.send_replace(Intention::Netrual);
+                                        
+                                        if let Ok(Some(server)) = state.database.get_from_servers_database(&process.name).await {
+                                            let _ = state.database.edit_server_in_db(ModifyElementData {
+                                                element: Element::Server(Server {
+                                                    servername: server.servername,
+                                                    provider: server.provider,
+                                                    providertype: server.providertype,
+                                                    location: server.location,
+                                                    sandbox: server.sandbox,
+                                                    created: true,
+                                                    node: server.node,
+                                                    server_metadata: server.server_metadata,
+                                                }),
+                                                jwt: "".into(),
+                                                require_auth: false,
+                                            }).await;
+                                        }
+                                    }
                                 }
                                 interval.tick().await;
                             }
@@ -702,10 +744,10 @@ async fn spawn_server_background_tasks(
                             };
                             if let Ok(mut rx) = server_state_request.stream_transport(inner_arc_state.clone()).await {
                                 loop {
-                                    let status = rx.borrow().clone();
-                                    if status != process_guard.load().status {
+                                    let status_info = rx.borrow().clone();
+                                    if status_info.status != process_guard.load().status {
                                         let mut inner_process = (*process_guard.load_full()).clone();
-                                        inner_process.status = status;
+                                        inner_process.status = status_info.status;
                                         process_guard.store(Arc::new(inner_process));
                                     }   
                                     let server_check_event = inner_server_check_event_rx.borrow().clone();
@@ -732,6 +774,27 @@ async fn spawn_server_background_tasks(
                                             let _ = inner_server_check_event.send_replace(ServerCheckEvent::Remove(new_server));
                                             break 'server_status_task;
                                         } 
+                                    } else if matches!(*process.intention.borrow(), Intention::Creating){
+                                        if matches!(process.stage, Stage::Created) || matches!(process.stage, Stage::Start) {
+                                            process.intention.send_replace(Intention::Netrual);
+                                            
+                                            if let Ok(Some(server)) = state.database.get_from_servers_database(&process.name).await {
+                                                let _ = state.database.edit_server_in_db(ModifyElementData {
+                                                    element: Element::Server(Server {
+                                                        servername: server.servername,
+                                                        provider: server.provider,
+                                                        providertype: server.providertype,
+                                                        location: server.location,
+                                                        sandbox: server.sandbox,
+                                                        created: true,
+                                                        node: server.node,
+                                                        server_metadata: server.server_metadata,
+                                                    }),
+                                                    jwt: "".into(),
+                                                    require_auth: false,
+                                                }).await;
+                                            }
+                                        }
                                     }
                                     let _ = rx.changed().await;
                                 } 
@@ -1122,6 +1185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/api/startserver", post(start_server))
         .route("/api/stopserver", post(stop_server))
         .route("/api/setserver", post(set_server))
+        .route("/api/initserver", post(init_server))
         .route("/api/getserver", post(get_server))
         .route("/api/edituser", post(edit_user))
         .route("/api/getuser", post(get_user))
@@ -2083,7 +2147,8 @@ async fn ensure_server_process_from_servername(state: &AppState, servername: Str
             rcon_connection: None,
             status_method,
             status: ServerStatus::Unknown,
-            intention: server_intention_tx
+            intention: server_intention_tx,
+            stage: Stage::default(),
             // user_polling_event: user_polling_tx,
         })));
         state.server_processes.insert(servername.clone(), server_process.clone());
@@ -2981,6 +3046,7 @@ async fn delete_server(
     Ok(StatusCode::CREATED.into_response())
 }
 
+// TODO: consider an admin override for the requirement a server already be created
 pub async fn start_server(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     session: tower_sessions::Session,
@@ -3009,6 +3075,15 @@ pub async fn start_server(
             process
         }
     };
+
+    // if let Ok(Some(db_server)) = state.database.get_from_servers_database(&current_process_lock.load().name).await {
+    //     if !db_server.created {
+    //         return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    //     }
+    // } else {
+    //     return StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    // };
+    
 
     let mut current_process: ServerProcesses = (*current_process_lock.load_full()).clone();
 
@@ -3134,11 +3209,11 @@ async fn add_server(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let settings = state
-        .database
-        .get_settings()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // let settings = state
+    //     .database
+    //     .get_settings()
+    //     .await
+    //     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let server_process_lock = ensure_server_process_from_servername(&state, request.common.servername.clone())
         .await;
@@ -3150,7 +3225,7 @@ async fn add_server(
         interface: server_process.console_interface.clone(),
         details: request.common.clone(),
     };
-    server_process_lock.store(Arc::new(server_process));
+    server_process_lock.store(Arc::new(server_process.clone()));
     if let Err(err) = create_server_request
         .stream_transport(arc_state.clone())
         .await
@@ -3160,9 +3235,14 @@ async fn add_server(
     };
     
     let set_server_request = SetServerRequest {
-        servername: request.common.servername
+        servername: request.common.servername.clone()
     };
     let _ = set_server_request.node_transport(&state).await;
+
+    if request.common.create {
+        state.server_check_event.send_replace(ServerCheckEvent::Add(request.common.servername));
+        server_process.intention.send_replace(Intention::Creating);
+    }
 
     let server_data_request = ServerDataRequest {};
     let _ = server_data_request.node_transport(&state).await;
@@ -3504,6 +3584,51 @@ async fn edit_user(
     Ok(result)
 }
 
+// TODO: consider an admin override for the requirement a server has not already been initialized
+async fn init_server(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
+    auth_session: AuthSession,
+    headers: HeaderMap,
+) -> StatusCode {
+    let state = arc_state.load();
+
+    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
+    if !authorized {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let current_process_lock = match get_current_process(session.clone(), &state).await {
+        Ok(process) => {
+            process
+        }
+        Err(_) => {
+            let Ok(Some(servername)) = get_current_observing_process(session.clone(), &state).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR
+            };
+
+            let process = ensure_server_process_from_servername(&state, servername.clone()).await;
+            if set_process_for_user(session.clone(), servername, &state).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR
+            };
+            process
+        }
+    };
+
+    if let Ok(Some(db_server)) = state.database.get_from_servers_database(&current_process_lock.load().name).await {
+        if db_server.created {
+            return StatusCode::INTERNAL_SERVER_ERROR
+        }
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR
+    };
+    
+
+    let current_process = current_process_lock.load();
+    current_process.intention.send_replace(Intention::Creating);
+
+    todo!()
+}
+
 // This sets the current server
 async fn set_server(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
@@ -3551,10 +3676,10 @@ async fn set_server(
         let server_state_request = ServerStateRequest {
             timeout: true
         };
-        let Ok(status) = server_state_request.node_transport(&state).await else {
+        let Ok(status_info) = server_state_request.node_transport(&state).await else {
             return StatusCode::INTERNAL_SERVER_ERROR
         };
-        if !matches!(status, ServerStatus::Up){
+        if !matches!(status_info.status, ServerStatus::Up){
             return StatusCode::OK;
         } 
 
@@ -3659,13 +3784,13 @@ async fn user_me_console(session: tower_sessions::Session, State(arc_state): Sta
     let current_process = current_process_lock.load();
     
     let server_state_request = ServerStateRequest { timeout: true };
-    let Ok(status) = server_state_request.node_transport(&state).await else {
+    let Ok(status_info) = server_state_request.node_transport(&state).await else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
     Json(FrontendConsoleInfoResponse { 
         console_active: current_process.console_interface.active(), 
-        server_status: status 
+        server_status: status_info.status
     }).into_response()
 }
 

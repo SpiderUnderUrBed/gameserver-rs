@@ -134,7 +134,6 @@ impl KubeRemoteRequest for ListNodeInfoRequest {
                         enabled: NodeEnabled::Unknown,
                         nodetype: NodeType::Inbuilt,
                         k8s_type: node.k8s_type.into(),
-                        gameserver: serde_json::Value::String(node.gameserver),
                         ..Default::default()
                     })
                 } else {

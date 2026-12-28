@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::process::Child;
+use tokio::sync::RwLock;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -39,6 +40,7 @@ use crate::transport::node_transport_spec::ConnectServerRequest;
 use crate::transport::node_transport_spec::ConsoleRequest;
 use crate::transport::node_transport_spec::CreateServerRequest;
 use crate::transport::node_transport_spec::DeleteServerRequest;
+use crate::transport::node_transport_spec::InitServerRequest;
 use crate::transport::node_transport_spec::Ping;
 use crate::transport::node_transport_spec::PingResponse;
 use crate::transport::node_transport_spec::ServerDataRequest;
@@ -64,9 +66,6 @@ use general_networked_filesystem::core::FileOperations;
 
 #[cfg(not(feature = "grpc_experimental"))]
 use general_networked_filesystem::wrapper::FileSystemHandler;
-
-#[cfg(not(feature = "grpc_experimental"))]
-use tokio::sync::RwLock;
 
 #[cfg(not(feature = "grpc_experimental"))]
 use crate::transport::node_transport::RequestByteExecutable;
@@ -738,9 +737,21 @@ pub struct FsMetadata {
     pub canonical_path: String,
 }
 
+#[derive(Default, Serialize, Clone, Debug, Deserialize)]
+pub enum Stage {
+    #[default]
+    None,
+    PreHook,
+    Install,
+    PostHook,
+    Created,
+    Start
+}
+
 pub struct ServerProcesses {
     proxy_tx: Arc<DashMap<String, mpsc::UnboundedSender<String>>>,
     stdin_ref: Arc<Mutex<Option<ChildStdin>>>,
+    stage: Arc<RwLock<Stage>>,
     active: Arc<AtomicBool>,
 }
 
@@ -825,13 +836,19 @@ fn get_env_var_or_arg<T: std::str::FromStr>(env_var: &str, default: Option<T>) -
         .or(default)
 }
 
-pub async fn ensure_server_process(state: &Arc<AppState>) -> Arc<ServerProcesses> {
-    let servername = state.current_server.lock().await.clone();
-
-    if let Some(servername) = servername {
-        if let Some(process) = state.server_processes.get(&servername) {
-            return process.clone();
+pub async fn ensure_server_process(state: &Arc<AppState>, servername_option: Option<String>) -> Result<Arc<ServerProcesses>, ()> {
+    let servername = {
+        if let Some(servername) = servername_option {
+            servername
+        } else if let Some(servername) = state.current_server.lock().await.clone() {
+            servername
+        } else {
+            return Err(())
         }
+    };
+
+    if let Some(process) = state.server_processes.get(&servername) {
+        return Ok(process.clone());
     }
 
     // let (cmd_tx, cmd_rx) = mpsc::channel::<String>(10_000);
@@ -841,15 +858,15 @@ pub async fn ensure_server_process(state: &Arc<AppState>) -> Arc<ServerProcesses
         stdin_ref: Arc::new(Mutex::new(None)),
         active: Arc::new(AtomicBool::new(false)),
         proxy_tx: Arc::new(DashMap::new()),
+        stage: Arc::new(RwLock::new(Stage::default()))
     });
 
-    if let Some(servername) = &*state.current_server.lock().await {
-        state
-            .server_processes
-            .insert(servername.clone(), new_process.clone());
-    }
+    state
+        .server_processes
+        .insert(servername.clone(), new_process.clone());
 
-    new_process
+
+    Ok(new_process)
 }
 
 pub async fn create_server_handler(
@@ -857,7 +874,23 @@ pub async fn create_server_handler(
     req: CreateServerRequest,
     addr: String
 ) -> Result<StreamResponse<String>, ErrorResponse> {
-    let process = ensure_server_process(&state.clone()).await;
+    if state.server_processes.contains_key(&req.servername){
+        return Err(ErrorResponse { 
+            error: "Server already exists; init to complete partially created server".into() 
+        })
+    }
+
+    let process = Arc::new(ServerProcesses {
+        stdin_ref: Arc::new(Mutex::new(None)),
+        active: Arc::new(AtomicBool::new(false)),
+        proxy_tx: Arc::new(DashMap::new()),
+        stage: Arc::new(RwLock::new(Stage::default()))
+    });
+
+    state
+        .server_processes
+        .insert(req.servername.clone(), process.clone());
+
     let (tx, rx) = mpsc::unbounded_channel();
     process.proxy_tx.insert(addr, tx);
 
@@ -880,7 +913,10 @@ pub async fn start_server_handler(
     _req: StartServerRequest,
     _addr: String,
 ) -> Result<StreamResponse<String>, ErrorResponse> {
-    let process = ensure_server_process(&state.clone()).await;
+    let process = ensure_server_process(&state.clone(), None).await
+        .map_err(|_| ErrorResponse {
+            error: "There is no server to start".into(),
+        })?;
     let stdin_ref = process.stdin_ref.clone();
     // let cmd_tx = process.cmd_tx.lock().await.clone();
     let proxy_tx = process.proxy_tx.clone();
@@ -1017,6 +1053,7 @@ pub async fn start_server_handler(
                     let arc_state_for_stdin = state.clone();
                     let status = process.active.clone();
                     let inner_process = process.clone();
+                    *inner_process.stage.write().await = Stage::Start;
                     tokio::spawn(async move {
                         if let Ok(mut handle) = spawn_command_live_output(
                             &arc_state_for_stdin,
@@ -1142,7 +1179,11 @@ pub async fn connect_server_handler(
     _req: ConnectServerRequest,
     _addr: String,
 ) -> Result<StreamResponse<String>, ErrorResponse> {
-    let process = ensure_server_process(&state.clone()).await;
+    let process = ensure_server_process(&state.clone(), None).await
+        .map_err(|_| ErrorResponse {
+            error: "There is no server to connect to".into(),
+        })?;
+
     let (tx, rx) = mpsc::unbounded_channel();
     process.proxy_tx.insert(_addr, tx);
 
@@ -1206,7 +1247,6 @@ pub async fn set_server_handler(
     req: SetServerRequest,
     _addr: String,
 ) -> Result<NoneResponse, ErrorResponse> {
-
     let mut db = state.db.lock().await;
     if db.server_index.get(&req.servername).is_none() {
         return Err(ErrorResponse {
@@ -1220,6 +1260,15 @@ pub async fn set_server_handler(
 
     Ok(NoneResponse {})
 }
+
+pub async fn init_server_handler(
+    state: &Arc<AppState>,
+    req: InitServerRequest,
+    _addr: String,
+) -> Result<NoneResponse, ErrorResponse> {
+    todo!()
+}
+
 async fn set_filter_handler(
     state: &Arc<AppState>,
     req: SetFilterRequest,
@@ -1339,15 +1388,18 @@ pub async fn server_state_handler(
     _req: ServerStateRequest,
     _addr: String
 ) -> Result<ServerStateResponse, NoneResponse> {
-    let process = ensure_server_process(state).await;
+    let process = ensure_server_process(&state.clone(), None).await
+        .map_err(|_| NoneResponse {})?;
+
+
     let status_bool = process.active.load(Ordering::SeqCst);
+
     let server_state_response: ServerStateResponse = ServerStateResponse {
-        r#type: "server_state".to_string(),
-        message: match status_bool {
+        stage: process.stage.read().await.clone(),
+        status: match status_bool {
             true => Status::Up,
             false => Status::Down
-        },
-        authcode: "0".to_string(),
+        }
     };
     Ok(server_state_response)
 }
@@ -1357,7 +1409,11 @@ pub async fn server_state_updates_handler(
     _req: ServerStateUpdatesRequest,
     _addr: String
 ) -> Result<StreamResponse<String>, ErrorResponse> {
-    let process = ensure_server_process(state).await;
+    let process = ensure_server_process(&state.clone(), None).await
+        .map_err(|_| ErrorResponse {
+            error: "There is no server to start".into(),
+        })?;
+
     let (tx, rx) = watch::channel(Status::Unknown);
     tokio::spawn(async move {
         loop {
@@ -1494,11 +1550,6 @@ async fn spawn_request_loop(
                     let _ = writer.send(bytes).await;
                 },
                 Some(mut out) = out_rx.recv() => {
-                    // if let Ok(msg) = serde_json::from_slice::<Value>(&out){
-                    //     println!("sending out {:?}", msg);
-                    // } else {
-                    //     println!("sending out {:?}", out);
-                    // }
                     out.push(b'\n');
                     if let Err(e) = writer.send(out).await {
                         eprintln!("[{}] Write error: {}", inner_addr, e);
@@ -1512,7 +1563,6 @@ async fn spawn_request_loop(
                         // it messes with tests
                         println!("[{}] Connection closed: {}", inner_addr, e);
                         let _ = inner_clients.client_event.send(ClientEvent::Remove(inner_addr));
-                        // eprintln!("[{}] Connection closed: {}", addr, e);
                         break 'outer;
                     }
                 },
@@ -1527,7 +1577,6 @@ async fn spawn_request_loop(
         while let Ok(_) = conn_handler.next().await {
             let line_str_result = conn_handler.recv_line().await;
             if let Ok(mut line_str) = line_str_result {
-                conn_handler.start_clean_hook().await;
                 line_str = line_str
                     .trim_matches(|c: char| c.is_whitespace() || c == '\0')
                     .to_string();
@@ -1538,7 +1587,6 @@ async fn spawn_request_loop(
                     }
                 }
 
-                // println!("got: {:#?}", line_str);
                 if let Ok(json_value) = serde_json::from_str::<Value>(&line_str) {
                     log_requests(json_value.clone(), addr.to_string(), line_str.to_string());
 
@@ -1651,7 +1699,6 @@ async fn spawn_request_loop(
                     println!("could not match request");
                 }
  
-                conn_handler.end_clean_hook().await;
             } else {
                 let bytes = conn_handler.recv_bytes();
                 let _ = fs_in_tx.send(bytes);
@@ -1856,6 +1903,8 @@ async fn create_server(
     create_server_request: CreateServerRequest
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
+    let status = process.active.clone();
+    let stage = process.stage.clone();
 
     let filtered_location = if create_server_request.location.starts_with("server/") {
         create_server_request.location.clone()
@@ -1954,75 +2003,88 @@ async fn create_server(
             "[create_server] set_location({filtered_location:?}) -> {set_loc_result:?}"
         );
         // let inner_cmd_tx = Arc::new(cmd_tx.clone());
-        tokio::spawn(async move {
-            if let Some(cmd) = prov.pre_hook() {
-                println!("[create_server] running pre_hook: {cmd:?}");
-                let sandbox = resolve_sandbox(&state).await;
-                let path = resolve_path(&state, &create_server_request.servername).await;
-                run_command_live_output(
-                    &state,
-                    cmd,
-                    sandbox,
-                    path.unwrap_or(String::new()),
-                    provider_config.clone().unwrap(),
-                    create_server_request.servername.clone(),
-                    "Pre-hook".into(),
-                    process.proxy_tx.clone(),
-                    Some(60000),
-                    None,
-                )
-                .await
-                .ok();
-                println!("[create_server] pre_hook done");
-            } else {
-                println!("[create_server] no pre_hook");
-            }
-            if let Some(cmd) = prov.install() {
-                println!("[create_server] running install: {cmd:?}");
-                let sandbox = resolve_sandbox(&state).await;
-                let path = resolve_path(&state, &create_server_request.servername).await;
-                run_command_live_output(
-                    &state,
-                    cmd,
-                    sandbox,
-                    path.unwrap_or(String::new()),
-                    provider_config.clone().unwrap(),
-                    create_server_request.servername.clone(),
-                    "Install".into(),
-                    process.proxy_tx.clone(),
-                    Some(60000),
-                    None,
-                )
-                .await
-                .ok();
-                println!("[create_server] install done");
-            } else {
-                println!("[create_server] no install cmd");
-            }
+        // tokio::spawn(async move {
+        if let Some(cmd) = prov.pre_hook() {
+            println!("[create_server] running pre_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
 
-            if let Some(cmd) = prov.post_hook() {
-                println!("[create_server] running post_hook: {cmd:?}");
-                let sandbox = resolve_sandbox(&state).await;
-                let path = resolve_path(&state, &create_server_request.servername).await;
-                run_command_live_output(
-                    &state,
-                    cmd,
-                    sandbox,
-                    path.unwrap_or(String::new()),
-                    provider_config.clone().unwrap(),
-                    create_server_request.servername.clone(),
-                    "Post-hook".into(),
-                    process.proxy_tx.clone(),
-                    Some(60000),
-                    None,
-                )
-                .await
-                .ok();
-                println!("[create_server] post_hook done");
-            } else {
-                println!("[create_server] no post_hook");
-            }
-        });
+            *stage.write().await = Stage::PreHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Pre-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+
+            println!("[create_server] pre_hook done");
+        } else {
+            println!("[create_server] no pre_hook");
+        }
+        if let Some(cmd) = prov.install() {
+            println!("[create_server] running install: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
+
+            *stage.write().await = Stage::Install;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Install".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+            println!("[create_server] install done");
+        } else {
+            println!("[create_server] no install cmd");
+        }
+
+        if let Some(cmd) = prov.post_hook() {
+            println!("[create_server] running post_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
+
+            *stage.write().await = Stage::PostHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Post-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status),
+            )
+            .await
+            .ok();
+
+            *stage.write().await = Stage::Created;
+
+            println!("[create_server] post_hook done");
+        } else {
+            println!("[create_server] no post_hook");
+        }
+        //});
     } else {
         println!("[create_server] no provider_object, skipping hooks");
     }
@@ -2077,6 +2139,7 @@ const PROVIDER_PATH: &str = "provider-db.json";
 // it will return it, otherwise it will continue onto the next bit of information until it can return the request peice of data
 // ProviderTypes is whats inputted and outputted,
 // ProviderReturnTypes is what you expect to be returned (does not need an argument)
+// TODO: try a struct with the builder pattern instead of this function
 async fn convert_provider(
     state: Arc<AppState>,
     inputs: Vec<ProviderTypes>,
