@@ -871,10 +871,10 @@ pub async fn ensure_server_process(state: &Arc<AppState>, servername_option: Opt
 
 pub async fn create_server_handler(
     state: &Arc<AppState>,
-    req: CreateServerRequest,
+    create_server_request: CreateServerRequest,
     addr: String
 ) -> Result<StreamResponse<String>, ErrorResponse> {
-    if state.server_processes.contains_key(&req.servername){
+    if state.server_processes.contains_key(&create_server_request.servername){
         return Err(ErrorResponse { 
             error: "Server already exists; init to complete partially created server".into() 
         })
@@ -889,17 +889,205 @@ pub async fn create_server_handler(
 
     state
         .server_processes
-        .insert(req.servername.clone(), process.clone());
+        .insert(create_server_request.servername.clone(), process.clone());
 
     let (tx, rx) = mpsc::unbounded_channel();
     process.proxy_tx.insert(addr, tx);
 
-    let _ = create_server(
-        state.clone(),
-        process.clone(),
-        req,
-    )
-    .await;
+
+    let status = process.active.clone();
+    let stage = process.stage.clone();
+
+    let filtered_location = if create_server_request.location.starts_with("server/") {
+        create_server_request.location.clone()
+    } else {
+        format!("server/{}", create_server_request.location)
+    };
+    println!("[create_server] filtered_location={filtered_location:?}");
+
+    {
+        let mut db = state.db.lock().await;
+        db.server_index.insert(
+            create_server_request.servername.to_string(),
+            ServerIndex {
+                location: filtered_location.to_string(),
+                provider: create_server_request.provider,
+                providertype: create_server_request.providertype,
+                sandbox: create_server_request.sandbox,
+                server_metadata: create_server_request.server_metadata,
+            },
+        );
+        save_db(&db);
+        println!("[create_server] db updated and saved");
+    }
+
+    if !create_server_request.create {
+        return Err(ErrorResponse {
+            error: "Not creating the server as 'create' is false".into(),
+        });
+    }
+
+    let provider = {
+        if let Some(ProviderTypes::Provider(provider)) = convert_provider(
+            state.clone(),
+            vec![ProviderTypes::Name(create_server_request.servername.clone())],
+            ProviderReturnTypes::Provider,
+        )
+        .await
+        {
+            println!("[create_server] resolved provider={provider:?}");
+            Some(provider)
+        } else {
+            println!("[create_server] convert_provider(Provider) returned None");
+            None
+        }
+    };
+
+    let path = {
+        if let Some(ProviderTypes::Path(path)) = convert_provider(
+            state.clone(),
+            vec![ProviderTypes::Name(create_server_request.servername.clone())],
+            ProviderReturnTypes::Path,
+        )
+        .await
+        {
+            println!("[create_server] resolved path={path:?}");
+            Some(path)
+        } else {
+            println!("[create_server] convert_provider(Path) returned None");
+            None
+        }
+    };
+
+    let provider_object = {
+        if let Some(ProviderTypes::Object(obj)) = convert_provider(
+            state.clone(),
+            vec![
+                ProviderTypes::Path(path.clone().unwrap_or(String::new())),
+                ProviderTypes::Provider(provider.clone().unwrap_or(String::new())),
+            ],
+            ProviderReturnTypes::Object,
+        )
+        .await
+        {
+            println!("[create_server] resolved provider_object name={:?}", obj.0);
+            Some(obj)
+        } else {
+            println!("[create_server] convert_provider(Object) returned None");
+            None
+        }
+    };
+
+    if let Some((name, provider_platforms)) = provider_object {
+        println!("[create_server] provider_object name={name:?}");
+
+        let provider_config = pick_platform(provider_platforms);
+        println!(
+            "[create_server] pick_platform result: {:?}",
+            provider_config.is_some()
+        );
+
+        let mut prov: ProviderGame = match provider_config.clone() {
+            Some(prov) => prov,
+            None => {
+                println!("[create_server] no platform available, returning error");
+                return Err(ErrorResponse { error: "no platform".to_string() });
+            }
+        }
+        .into();
+
+        let set_loc_result = prov.set_location(filtered_location.clone());
+        println!(
+            "[create_server] set_location({filtered_location:?}) -> {set_loc_result:?}"
+        );
+        // let inner_cmd_tx = Arc::new(cmd_tx.clone());
+        // tokio::spawn(async move {
+        if let Some(cmd) = prov.pre_hook() {
+            println!("[create_server] running pre_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
+
+            *stage.write().await = Stage::PreHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Pre-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+
+            println!("[create_server] pre_hook done");
+        } else {
+            println!("[create_server] no pre_hook");
+        }
+        if let Some(cmd) = prov.install() {
+            println!("[create_server] running install: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
+
+            *stage.write().await = Stage::Install;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Install".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+            println!("[create_server] install done");
+        } else {
+            println!("[create_server] no install cmd");
+        }
+
+        if let Some(cmd) = prov.post_hook() {
+            println!("[create_server] running post_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &create_server_request.servername).await;
+
+            *stage.write().await = Stage::PostHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                create_server_request.servername.clone(),
+                "Post-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status),
+            )
+            .await
+            .ok();
+
+            *stage.write().await = Stage::Created;
+
+            println!("[create_server] post_hook done");
+        } else {
+            println!("[create_server] no post_hook");
+        }
+        //});
+    } else {
+        println!("[create_server] no provider_object, skipping hooks");
+    }
+
+    println!("[create_server] returning Ok");
 
     let stream = unfold(rx, |mut rx| async {
         rx.recv().await.map(|value| (value, rx))
@@ -911,7 +1099,7 @@ pub async fn create_server_handler(
 pub async fn start_server_handler(
     state: &Arc<AppState>,
     _req: StartServerRequest,
-    _addr: String,
+    addr: String,
 ) -> Result<StreamResponse<String>, ErrorResponse> {
     let process = ensure_server_process(&state.clone(), None).await
         .map_err(|_| ErrorResponse {
@@ -922,7 +1110,7 @@ pub async fn start_server_handler(
     let proxy_tx = process.proxy_tx.clone();
 
     let (tx, rx) = mpsc::unbounded_channel();
-    process.proxy_tx.insert(_addr, tx);
+    process.proxy_tx.insert(addr, tx);
 
     if process.active.load(Ordering::SeqCst){
             return Err(ErrorResponse {
@@ -1263,10 +1451,221 @@ pub async fn set_server_handler(
 
 pub async fn init_server_handler(
     state: &Arc<AppState>,
-    req: InitServerRequest,
-    _addr: String,
-) -> Result<NoneResponse, ErrorResponse> {
-    todo!()
+    init_server_request: InitServerRequest,
+    addr: String,
+) -> Result<StreamResponse<String>, ErrorResponse> {
+
+
+    let current_server: String = state.current_server.lock().await.clone().ok_or(ErrorResponse {
+        error: "No current server".into(),
+    })?;
+
+    let db = state.db.lock().await;
+    let Some(server_entry) = db.server_index.get(&current_server) else {
+        return Err(ErrorResponse {
+            error: "Server has not been created".to_owned(),
+        });
+    };
+    let server = server_entry.clone();
+    drop(db);
+
+    let process: Arc<ServerProcesses> = {
+        if let Some(process) = state.server_processes.get(&current_server) {
+            process.clone()
+        } else {
+            let new_process = Arc::new(ServerProcesses {
+                stdin_ref: Arc::new(Mutex::new(None)),
+                active: Arc::new(AtomicBool::new(false)),
+                proxy_tx: Arc::new(DashMap::new()),
+                stage: Arc::new(RwLock::new(Stage::default()))
+            });
+            state
+                .server_processes
+                .insert(current_server.clone(), new_process.clone());
+            new_process
+        }
+    };
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    process.proxy_tx.insert(addr, tx);
+
+
+    let status = process.active.clone();
+    let stage = process.stage.clone();
+
+    let filtered_location = if server.location.starts_with("server/") {
+        server.location.clone()
+    } else {
+        format!("server/{}", server.location)
+    };
+
+    let provider = {
+        if let Some(ProviderTypes::Provider(provider)) = convert_provider(
+            state.clone(),
+            vec![ProviderTypes::Name(current_server.clone())],
+            ProviderReturnTypes::Provider,
+        )
+        .await
+        {
+            println!("[create_server] resolved provider={provider:?}");
+            Some(provider)
+        } else {
+            println!("[create_server] convert_provider(Provider) returned None");
+            None
+        }
+    };
+
+    let path = {
+        if let Some(ProviderTypes::Path(path)) = convert_provider(
+            state.clone(),
+            vec![ProviderTypes::Name(current_server.clone())],
+            ProviderReturnTypes::Path,
+        )
+        .await
+        {
+            println!("[create_server] resolved path={path:?}");
+            Some(path)
+        } else {
+            println!("[create_server] convert_provider(Path) returned None");
+            None
+        }
+    };
+
+    let provider_object = {
+        if let Some(ProviderTypes::Object(obj)) = convert_provider(
+            state.clone(),
+            vec![
+                ProviderTypes::Path(path.clone().unwrap_or(String::new())),
+                ProviderTypes::Provider(provider.clone().unwrap_or(String::new())),
+            ],
+            ProviderReturnTypes::Object,
+        )
+        .await
+        {
+            println!("[create_server] resolved provider_object name={:?}", obj.0);
+            Some(obj)
+        } else {
+            println!("[create_server] convert_provider(Object) returned None");
+            None
+        }
+    };
+
+    if let Some((name, provider_platforms)) = provider_object {
+        println!("[create_server] provider_object name={name:?}");
+
+        let provider_config = pick_platform(provider_platforms);
+        println!(
+            "[create_server] pick_platform result: {:?}",
+            provider_config.is_some()
+        );
+
+        let mut prov: ProviderGame = match provider_config.clone() {
+            Some(prov) => prov,
+            None => {
+                println!("[create_server] no platform available, returning error");
+                return Err(ErrorResponse { error: "no platform".to_string() });
+            }
+        }
+        .into();
+
+        let set_loc_result = prov.set_location(filtered_location.clone());
+        println!(
+            "[create_server] set_location({filtered_location:?}) -> {set_loc_result:?}"
+        );
+        // let inner_cmd_tx = Arc::new(cmd_tx.clone());
+        // tokio::spawn(async move {
+        if let Some(cmd) = prov.pre_hook() {
+            println!("[create_server] running pre_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &current_server).await;
+
+            *stage.write().await = Stage::PreHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                current_server.clone(),
+                "Pre-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+
+            println!("[create_server] pre_hook done");
+        } else {
+            println!("[create_server] no pre_hook");
+        }
+        if let Some(cmd) = prov.install() {
+            println!("[create_server] running install: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &current_server).await;
+
+            *stage.write().await = Stage::Install;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                current_server.clone(),
+                "Install".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status.clone())
+            )
+            .await
+            .ok();
+            println!("[create_server] install done");
+        } else {
+            println!("[create_server] no install cmd");
+        }
+
+        if let Some(cmd) = prov.post_hook() {
+            println!("[create_server] running post_hook: {cmd:?}");
+            let sandbox = resolve_sandbox(&state).await;
+            let path = resolve_path(&state, &current_server).await;
+
+            *stage.write().await = Stage::PostHook;
+
+            run_command_live_output(
+                &state,
+                cmd,
+                sandbox,
+                path.unwrap_or(String::new()),
+                provider_config.clone().unwrap(),
+                current_server.clone(),
+                "Post-hook".into(),
+                process.proxy_tx.clone(),
+                Some(60000),
+                Some(status),
+            )
+            .await
+            .ok();
+
+            *stage.write().await = Stage::Created;
+
+            println!("[create_server] post_hook done");
+        } else {
+            println!("[create_server] no post_hook");
+        }
+        //});
+    } else {
+        println!("[create_server] no provider_object, skipping hooks");
+    }
+
+    println!("[create_server] returning Ok");
+
+    let stream = unfold(rx, |mut rx| async {
+        rx.recv().await.map(|value| (value, rx))
+    });
+
+    Ok(StreamResponse::new(stream))
 }
 
 async fn set_filter_handler(
@@ -1591,7 +1990,7 @@ async fn spawn_request_loop(
                     log_requests(json_value.clone(), addr.to_string(), line_str.to_string());
 
                     if let Some(Value::String(message)) = json_value.get("message") {
-                        if  message != "start_server" && message != "connect_server" {
+                        if  message != "start_server" && message != "connect_server" && message != "init_server" {
                             match serde_json::from_value::<Box<dyn RequestByteExecutable>>(
                                 json_value.clone(),
                             ) {
@@ -1628,6 +2027,7 @@ async fn spawn_request_loop(
                                         Err(e) => {
                                             let _ =
                                                 out_tx.send(serde_json::to_vec(&e).unwrap()).await;
+                                            continue;
                                         }
                                     }
                                 }
@@ -1674,10 +2074,11 @@ async fn spawn_request_loop(
                                 Err(e) => {
                                     let _ =
                                         out_tx.send(serde_json::to_vec(&e).unwrap()).await;
+                                    continue;
                                 }
                             }
                         }
-                        Err(e) => {
+                        Err(_) => {
                         },
                     }
 
@@ -1728,23 +2129,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     let arc_db = Arc::new(Mutex::new(load_db()));
-
-    // TODO: remove this in favor of it being both written to a persistent db and insertions happening by the server
-    let mut db = arc_db.lock().await;
-    if !db.server_index.iter().any(|(name, _)| name == "minecraft") {
-        db.server_index.insert(
-            "minecraft".to_string(),
-            ServerIndex::new(
-                SERVER_DIR.to_string(),
-                "minecraft".to_string(),
-                "".to_string(),
-                true,
-                None,
-            ),
-        );
-        save_db(&db);
-    }
-    drop(db);
 
     ensure_server_directory().await;
 
@@ -1897,201 +2281,6 @@ pub async fn tcp_to_writer(stream: TcpStream) -> mpsc::Sender<Vec<u8>> {
     tx
 }
 
-async fn create_server(
-    state: Arc<AppState>,
-    process: Arc<ServerProcesses>,
-    create_server_request: CreateServerRequest
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-
-    let status = process.active.clone();
-    let stage = process.stage.clone();
-
-    let filtered_location = if create_server_request.location.starts_with("server/") {
-        create_server_request.location.clone()
-    } else {
-        format!("server/{}", create_server_request.location)
-    };
-    println!("[create_server] filtered_location={filtered_location:?}");
-
-    {
-        let mut db = state.db.lock().await;
-        db.server_index.insert(
-            create_server_request.servername.to_string(),
-            ServerIndex {
-                location: filtered_location.to_string(),
-                provider: create_server_request.provider,
-                providertype: create_server_request.providertype,
-                sandbox: create_server_request.sandbox,
-                server_metadata: create_server_request.server_metadata,
-            },
-        );
-        save_db(&db);
-        println!("[create_server] db updated and saved");
-    }
-
-    let provider = {
-        if let Some(ProviderTypes::Provider(provider)) = convert_provider(
-            state.clone(),
-            vec![ProviderTypes::Name(create_server_request.servername.clone())],
-            ProviderReturnTypes::Provider,
-        )
-        .await
-        {
-            println!("[create_server] resolved provider={provider:?}");
-            Some(provider)
-        } else {
-            println!("[create_server] convert_provider(Provider) returned None");
-            None
-        }
-    };
-
-    let path = {
-        if let Some(ProviderTypes::Path(path)) = convert_provider(
-            state.clone(),
-            vec![ProviderTypes::Name(create_server_request.servername.clone())],
-            ProviderReturnTypes::Path,
-        )
-        .await
-        {
-            println!("[create_server] resolved path={path:?}");
-            Some(path)
-        } else {
-            println!("[create_server] convert_provider(Path) returned None");
-            None
-        }
-    };
-
-    let provider_object = {
-        if let Some(ProviderTypes::Object(obj)) = convert_provider(
-            state.clone(),
-            vec![
-                ProviderTypes::Path(path.clone().unwrap_or(String::new())),
-                ProviderTypes::Provider(provider.clone().unwrap_or(String::new())),
-            ],
-            ProviderReturnTypes::Object,
-        )
-        .await
-        {
-            println!("[create_server] resolved provider_object name={:?}", obj.0);
-            Some(obj)
-        } else {
-            println!("[create_server] convert_provider(Object) returned None");
-            None
-        }
-    };
-
-    if let Some((name, provider_platforms)) = provider_object {
-        println!("[create_server] provider_object name={name:?}");
-
-        let provider_config = pick_platform(provider_platforms);
-        println!(
-            "[create_server] pick_platform result: {:?}",
-            provider_config.is_some()
-        );
-
-        let mut prov: ProviderGame = match provider_config.clone() {
-            Some(prov) => prov,
-            None => {
-                println!("[create_server] no platform available, returning error");
-                return Err("No platform".into());
-            }
-        }
-        .into();
-
-        let set_loc_result = prov.set_location(filtered_location.clone());
-        println!(
-            "[create_server] set_location({filtered_location:?}) -> {set_loc_result:?}"
-        );
-        // let inner_cmd_tx = Arc::new(cmd_tx.clone());
-        // tokio::spawn(async move {
-        if let Some(cmd) = prov.pre_hook() {
-            println!("[create_server] running pre_hook: {cmd:?}");
-            let sandbox = resolve_sandbox(&state).await;
-            let path = resolve_path(&state, &create_server_request.servername).await;
-
-            *stage.write().await = Stage::PreHook;
-
-            run_command_live_output(
-                &state,
-                cmd,
-                sandbox,
-                path.unwrap_or(String::new()),
-                provider_config.clone().unwrap(),
-                create_server_request.servername.clone(),
-                "Pre-hook".into(),
-                process.proxy_tx.clone(),
-                Some(60000),
-                Some(status.clone())
-            )
-            .await
-            .ok();
-
-            println!("[create_server] pre_hook done");
-        } else {
-            println!("[create_server] no pre_hook");
-        }
-        if let Some(cmd) = prov.install() {
-            println!("[create_server] running install: {cmd:?}");
-            let sandbox = resolve_sandbox(&state).await;
-            let path = resolve_path(&state, &create_server_request.servername).await;
-
-            *stage.write().await = Stage::Install;
-
-            run_command_live_output(
-                &state,
-                cmd,
-                sandbox,
-                path.unwrap_or(String::new()),
-                provider_config.clone().unwrap(),
-                create_server_request.servername.clone(),
-                "Install".into(),
-                process.proxy_tx.clone(),
-                Some(60000),
-                Some(status.clone())
-            )
-            .await
-            .ok();
-            println!("[create_server] install done");
-        } else {
-            println!("[create_server] no install cmd");
-        }
-
-        if let Some(cmd) = prov.post_hook() {
-            println!("[create_server] running post_hook: {cmd:?}");
-            let sandbox = resolve_sandbox(&state).await;
-            let path = resolve_path(&state, &create_server_request.servername).await;
-
-            *stage.write().await = Stage::PostHook;
-
-            run_command_live_output(
-                &state,
-                cmd,
-                sandbox,
-                path.unwrap_or(String::new()),
-                provider_config.clone().unwrap(),
-                create_server_request.servername.clone(),
-                "Post-hook".into(),
-                process.proxy_tx.clone(),
-                Some(60000),
-                Some(status),
-            )
-            .await
-            .ok();
-
-            *stage.write().await = Stage::Created;
-
-            println!("[create_server] post_hook done");
-        } else {
-            println!("[create_server] no post_hook");
-        }
-        //});
-    } else {
-        println!("[create_server] no provider_object, skipping hooks");
-    }
-
-    println!("[create_server] returning Ok");
-    Ok(())
-}
 
 async fn resolve_sandbox(state: &Arc<AppState>) -> bool {
     if let Some(ProviderTypes::Sandbox(sandbox)) =

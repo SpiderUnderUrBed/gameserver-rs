@@ -507,9 +507,10 @@ pub struct Intergration {
     any(feature = "full-stack", feature = "database"),
     derive(sqlx::Type)
 )]
+#[serde(default)]
 pub struct ServerMetadata {
-    pub(crate) start_keyword: String,
-    pub(crate) stop_keyword: String
+    pub(crate) start_keyword: Option<String>,
+    pub(crate) stop_keyword: Option<String>
 }
 
 // I made the mistake of NOT documenting my original plans for provider and providertype,
@@ -530,7 +531,7 @@ pub struct Server {
     pub created: bool,
     pub node: String,
     #[cfg_attr(any(feature = "full-stack", feature = "database"), sqlx(json))]
-    pub server_metadata: Option<ServerMetadata>,
+    pub server_metadata: ServerMetadata,
 }
 
 #[cfg(any(feature = "full-stack", feature = "docker", feature = "database"))]

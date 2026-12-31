@@ -3,6 +3,7 @@
 	import TopmostBar from '../../components/dashboard/TopmostBar.svelte';
 	import { onMount } from 'svelte';
 	import { serverConsole, type GetCurrentNodeResponse } from '../../lib/stores/serverConsoleStore.svelte';
+	import { serversStore } from '../../lib/stores/serversStore.svelte';
 	import { toast } from 'svelte-sonner';
 	import { httpClient } from '../../lib/utils/http';
 	import { shouldNotifyOnce } from '../../lib/utils/sessionNotification';
@@ -31,8 +32,8 @@
 	let selectServerReminder = async () => {
 		let found_server = false;
 		try {
-			await serverConsole.fetchCurrentServer();
-			if (serverConsole.selectedServer) {
+			await serversStore.fetchOwnServer();
+			if (serversStore.selectedServer) {
 				found_server = true;
 			}
 		} catch (e) {
@@ -57,7 +58,7 @@
 		const basePath = metaTag?.getAttribute('content')?.replace(/\/$/, '') ?? '';
 		serverConsole.init(basePath);
 		await Promise.allSettled([
-			serverConsole.fetchCurrentServer(),
+			serversStore.fetchOwnServer(),
 			serverConsole.getCurrentNode()
 		]);
 		await Promise.allSettled([

@@ -52,7 +52,7 @@ export class ServerConsoleState {
 	public servers = $state<ServerData[]>([]);
 	public integrations = $state<any[]>([]);
 	public selectedNode = $state<string | null>(null);
-	public selectedServer = $state<string | null>(null);
+	
 	public filters = $state<Filters[] | undefined>();
 	//public statusIndicator = $state<'up' | 'down' | 'unknown'>('unknown');
 	public rawOutputEnabled = $state(false);
@@ -63,7 +63,6 @@ export class ServerConsoleState {
 	private oldMessage = $state('');
 	private pendingEntries: ConsoleEntry[] = [];
 	private flushTimer: ReturnType<typeof setTimeout> | null = null;
-
 
 	// public scrollContainer: HTMLDivElement;
 
@@ -77,7 +76,6 @@ export class ServerConsoleState {
 		this.basePath = basePath.replace(/\/$/, '');
 		this.fetchNodes();
 		this.fetchServers();
-		this.fetchCurrentServer();
 		this.fetchIntegrations();
 		this.loadTopmostButtons();
 		this.connectWebSocket();
@@ -101,15 +99,15 @@ export class ServerConsoleState {
 			console.error(e);
 		}
 	}
-	public async fetchCurrentServer(){
-		try {
-			let response = await httpClient.post("/api/getserver", { json: { element: "" } }).json<ServerData>();
-			console.log(response);
-			this.selectedServer = response.servername;
-		} catch (e) {
-			console.error(e);
-		}
-	}
+	// public async fetchCurrentServer(){
+	// 	try {
+	// 		let response = await httpClient.post("/api/getserver", { json: { element: "" } }).json<ServerData>();
+	// 		console.log(response);
+	// 		this.selectedServer = response.servername;
+	// 	} catch (e) {
+	// 		console.error(e);
+	// 	}
+	// }
 	public async consoleActive() : Promise<ConsoleData | undefined> {
 		try {
 			const resp = await httpClient.get(`/api/user/me/console`).json<ConsoleData>();
@@ -186,13 +184,10 @@ export class ServerConsoleState {
 				const out = typeof payload === 'string' ? payload : JSON.stringify(payload);
 				console.log("message: " + out);
 				this.currentWsEntry.set(out);
-				//if (this.correctMessage(out)) {
-					console.log("correct message");
 					const filtered = this.filterMessage(this.filters, this.cleanOutput(this.cleanJson(out)));
 					// TODO: consider if i want to keep the hardcoded filter for undefined, or fix wherever it
 					// might be coming from
 					if (filtered !== "" && filtered !== undefined && filtered !== "undefined") {
-						console.log("got past filtering");
 						this.addConsoleEntry({ type: 'output', text: filtered, count: 0 });
 					}
 				//}
@@ -370,26 +365,7 @@ export class ServerConsoleState {
 			console.error('updateStatus error', err);
 		}
 	}
-	public async setServer(servername: string){
-		try {
-			let response = await httpClient.post(`/api/setserver`, {
-				json: {
-					element: {
-						kind: "String",
-						data: servername
-					},
-					jwt: "",
-					require_auth: true
 
-				}
-			});
-			if (response.ok) {
-				this.selectedServer = servername;
-			}
-		} catch (e) {
-			console.error(e);
-		}
-	}
 
 	public async startServer() {
 		await this.updateStatus();
@@ -465,6 +441,7 @@ export class ServerConsoleState {
 						node,
 						create,
 						sandbox,
+						server_metadata: {}
 					}
 				})
 				.json();

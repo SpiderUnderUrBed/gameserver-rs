@@ -9,7 +9,7 @@ use tokio::{
     io::AsyncWriteExt, net::TcpStream, sync::{Mutex, Notify, RwLock, broadcast, mpsc::{self, UnboundedReceiver, UnboundedSender}, watch}, time::{sleep, timeout}
 };
 use tokio_util::sync::CancellationToken;
-use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, ServerStatusInfo, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServer, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
+use crate::{OrchestratorClients, ServerCheckEvent, ServerStatus, ServerStatusInfo, StatusMethod, UserClient, transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServer, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, InitServerRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, RemoteFile, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StateActionType, StopServerRequest, StreamTransportable}};
 use crate::{
     AuthTcpMessage, ConsoleData, IncomingMessage,
     IntegrationCommands, KubeLocalRequest, LogLine, NodeWithConn,
@@ -500,11 +500,7 @@ impl NodeTransportable for DeleteServerRequest {
     }
 }
 
-#[derive(Serialize)]
-struct OutboundServerRequest {
-    #[serde(flatten)]
-    request: CreateServer
-}
+
 
 impl StreamTransportable for CreateServerRequest {
     type Output = ();
@@ -520,8 +516,71 @@ impl StreamTransportable for CreateServerRequest {
             return Err("No connection working".into());
         };
 
-        let bytes = convert_into_request(&OutboundServerRequest {
-            request: self.details.clone(),
+        let bytes = convert_into_request(&self.details.clone()).unwrap();
+
+        let state = arc_state.load();
+        if connection_handler.proxy_tx.is_none(){
+            return Err("no stream".into());
+        }
+        let _ = connection_handler.proxy_tx.clone().unwrap().send(bytes);
+        let (tx, proxy_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let share_tx_guard = connection_handler.share_tx.clone();
+        drop(state);
+        let mut share_tx = share_tx_guard.lock().await;
+        let index = share_tx.len();
+        share_tx.insert(index, tx);
+        drop(share_tx);
+
+        let console_task = ConsoleTask {
+            share_tx_guard: share_tx_guard.clone(),
+            input: proxy_rx,
+        };
+
+        let stream = stream::unfold(console_task, move |mut console_task| {
+            async move {
+                loop {
+                    match console_task.input.recv().await {
+                        Some(bytes) => {
+                            if let Ok(value) = serde_json::from_slice::<ConsoleData>(&bytes) {
+                                return Some((value, console_task));
+                            }
+                        }
+                        None => {
+                            let mut share_tx = console_task.share_tx_guard.lock().await;
+                            share_tx.remove(&index);
+                            return None;
+                        }
+                    }
+                }
+            }
+        });
+
+        *self.interface.console_out.lock().await = Some(stream.boxed());
+        let _ = self.interface.active_event.send_replace(ConsoleEvent::Starting);
+
+        Ok(())
+    }
+}
+
+
+impl StreamTransportable for InitServerRequest {
+    type Output = ();
+    async fn stream_transport(
+        &mut self,
+        arc_state: Arc<ArcSwap<AppState>>,
+    ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+        let Some(ref current_node) = arc_state.load().current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
+            return Err("No connection working".into());
+        };
+
+        let bytes = convert_into_request(&IncomingMessage {
+            message: "init_server".to_string(),
+            message_type: "".to_string(),
+            authcode: "0".to_string(),
         }).unwrap();
 
         let state = arc_state.load();

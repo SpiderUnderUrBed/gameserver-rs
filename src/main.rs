@@ -29,7 +29,7 @@ use crate::http::HeaderMap;
 use crate::kubernetes::{BuildDeploymentRequest, ListNodeInfoRequest};
 use crate::middleware::from_fn;
 use crate::orchestrator::kubernetes::{GetK8sTypeRequest, VerifyIsK8sGameserverRequest};
-use crate::transport::node_transport_spec::FileOperation;
+use crate::transport::node_transport_spec::{FileOperation, InitServerRequest};
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -3123,6 +3123,66 @@ pub async fn start_server(
     StatusCode::CREATED.into_response()
 }
 
+// TODO: consider an admin override for the requirement a server has not already been initialized
+async fn init_server(
+    State(arc_state): State<Arc<ArcSwap<AppState>>>,
+    session: tower_sessions::Session,
+    auth_session: AuthSession,
+    headers: HeaderMap,
+) -> StatusCode {
+    let state = arc_state.load();
+
+    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
+    if !authorized {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let current_process_lock = match get_current_process(session.clone(), &state).await {
+        Ok(process) => {
+            process
+        }
+        Err(_) => {
+            let Ok(Some(servername)) = get_current_observing_process(session.clone(), &state).await else {
+                return StatusCode::INTERNAL_SERVER_ERROR
+            };
+
+            let process = ensure_server_process_from_servername(&state, servername.clone()).await;
+            if set_process_for_user(session.clone(), servername, &state).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR
+            };
+            process
+        }
+    };
+
+    if let Ok(Some(db_server)) = state.database.get_from_servers_database(&current_process_lock.load().name).await {
+        if db_server.created {
+            return StatusCode::INTERNAL_SERVER_ERROR
+        }
+    } else {
+        return StatusCode::INTERNAL_SERVER_ERROR
+    };
+
+    let current_process = current_process_lock.load();
+
+    state.server_check_event.send_replace(ServerCheckEvent::Add(current_process.name.clone()));
+    current_process.intention.send_replace(Intention::Creating);
+
+    let mut init_server_request = InitServerRequest {
+        servername: current_process.name.clone(),
+        interface: current_process.console_interface.clone(),
+    };
+
+    if let Err(err) = init_server_request
+        .stream_transport(arc_state.clone())
+        .await
+    {
+        eprintln!("{:#?}", err);
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+    
+    
+    StatusCode::OK
+}
+
 async fn add_server(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
     session: tower_sessions::Session,
@@ -3584,51 +3644,6 @@ async fn edit_user(
     Ok(result)
 }
 
-// TODO: consider an admin override for the requirement a server has not already been initialized
-async fn init_server(
-    State(arc_state): State<Arc<ArcSwap<AppState>>>,
-    session: tower_sessions::Session,
-    auth_session: AuthSession,
-    headers: HeaderMap,
-) -> StatusCode {
-    let state = arc_state.load();
-
-    let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
-    if !authorized {
-        return StatusCode::UNAUTHORIZED;
-    }
-    let current_process_lock = match get_current_process(session.clone(), &state).await {
-        Ok(process) => {
-            process
-        }
-        Err(_) => {
-            let Ok(Some(servername)) = get_current_observing_process(session.clone(), &state).await else {
-                return StatusCode::INTERNAL_SERVER_ERROR
-            };
-
-            let process = ensure_server_process_from_servername(&state, servername.clone()).await;
-            if set_process_for_user(session.clone(), servername, &state).await.is_err() {
-                return StatusCode::INTERNAL_SERVER_ERROR
-            };
-            process
-        }
-    };
-
-    if let Ok(Some(db_server)) = state.database.get_from_servers_database(&current_process_lock.load().name).await {
-        if db_server.created {
-            return StatusCode::INTERNAL_SERVER_ERROR
-        }
-    } else {
-        return StatusCode::INTERNAL_SERVER_ERROR
-    };
-    
-
-    let current_process = current_process_lock.load();
-    current_process.intention.send_replace(Intention::Creating);
-
-    todo!()
-}
-
 // This sets the current server
 async fn set_server(
     State(arc_state): State<Arc<ArcSwap<AppState>>>,
@@ -3718,7 +3733,6 @@ async fn get_server(
         }
     }
 
-    // A bit unusual to have two ?? but it works in this case
     let result = state
         .database
         .get_from_servers_database(&server_to_get)
@@ -4698,7 +4712,7 @@ mod tests {
                         sandbox: false,
                         created: false,
                         node: "test".to_string(),
-                        server_metadata: Some(ServerMetadata::default()),
+                        server_metadata: ServerMetadata::default(),
                     };
                     
                 let result: Result<StatusCode, Box<dyn Error + Send + Sync>> = database.create_server_in_db(server).await;
@@ -4725,7 +4739,7 @@ mod tests {
                         sandbox: false,
                         created: false,
                         node: "test".to_owned(),
-                        server_metadata: Some(ServerMetadata::default()),
+                        server_metadata: ServerMetadata::default(),
                     };
 
                 let result = database.create_server_in_db(server).await;

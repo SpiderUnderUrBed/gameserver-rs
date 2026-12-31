@@ -1,5 +1,5 @@
 use crate::transport::node_transport::proto::{DownloadRequest, FileChunk};
-use crate::transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StopServerRequest, StreamTransportable};
+use crate::transport::node_transport_spec::{CapabilitiesRequest, ConnectServerRequest, CreateServerRequest, CustomNodeTransportable, DeleteServerRequest, FileDownloadRequest, FileOperation, FileUploadRequest, FilterRequest, InitServerRequest, IntegrationKeyRequest, MigrateRequest, NodeTransportable, NodeTransportableMut, Ping, ServerDataRequest, ServerStateRequest, ServernameRequest, SetServerRequest, StartServerRequest, StopServerRequest, StreamTransportable};
 use crate::transport::node_transport_spec::RemoteFile;
 use crate::{AuthTcpMessage, IncomingMessage, NodeWithConn, ServerStatusInfo, Stage, StreamResult, UserClient};
 use crate::{
@@ -262,18 +262,12 @@ impl NodeTransportable for CreateServerRequest {
             providertype: self.details.providertype.clone(),
             location: self.details.location.clone(),
             create: self.details.create.clone(),
-            server_metadata: {
-                if let Some(metadata) = &self.details.server_metadata {
-                    Some(
-                        proto::ServerMetadata {
-                            start_keyword: metadata.start_keyword.clone(),
-                            stop_keyword: metadata.stop_keyword.clone(),
-                        }
-                    )
-                } else {
-                    None
-                }
-            },
+            server_metadata: Some(proto::ServerMetadata {
+                            start_keyword: self.details.server_metadata.start_keyword.clone(),
+                            stop_keyword: self.details.server_metadata.stop_keyword.clone(),
+                        }),
+            node: self.details.node.clone(),
+            sandbox: self.details.sandbox.clone(),
         };
 
         let _ = clients
@@ -427,18 +421,12 @@ impl StreamTransportable for CreateServerRequest {
             providertype: self.details.providertype.clone(),
             location: self.details.location.clone(),
             create: self.details.create.clone(),
-            server_metadata: {
-                if let Some(metadata) = &self.details.server_metadata {
-                    Some(
-                        proto::ServerMetadata {
-                            start_keyword: metadata.start_keyword.clone(),
-                            stop_keyword: metadata.stop_keyword.clone(),
-                        }
-                    )
-                } else {
-                    None
-                }
-            },
+            server_metadata: Some(proto::ServerMetadata {
+                            start_keyword: self.details.server_metadata.start_keyword.clone(),
+                            stop_keyword: self.details.server_metadata.stop_keyword.clone(),
+                        }),
+            node: self.details.node.clone(),
+            sandbox: self.details.sandbox.clone()
         };
 
         let Some(clients) = connection_handler.clients.as_ref().clone() else {
@@ -483,6 +471,69 @@ impl StreamTransportable for CreateServerRequest {
         }
     }
 }
+
+
+impl StreamTransportable for InitServerRequest {
+    type Output = ();
+    async fn stream_transport(
+        &mut self,
+        arc_state: Arc<ArcSwap<AppState>>,
+    ) -> Result<Self::Output, Box<dyn Error + Send + Sync>> {
+        let state = arc_state.load();
+
+        let Some(ref current_node) = state.current_node else {
+            return Err("No current node".into());
+        };
+        let connection = current_node.connection.clone();
+        let Some(connection_handler) =  connection else {
+            return Err("No connection working".into());
+        };
+
+        let request = proto::InitServerRequest {};
+
+        let Some(clients) = connection_handler.clients.as_ref().clone() else {
+            return Err("no clients".into())
+        };
+
+        match clients.server_edit_client.clone().init(request).await {
+            Ok(response_stream) => {
+                let raw_stream = response_stream.into_inner();
+                let stream = stream::unfold(raw_stream, move |mut raw_stream| {
+                    async move {
+                        loop {
+                            if let Some(result) = raw_stream.next().await {
+                                match result {
+                                    Ok(message) => {
+                                        let console_data: ConsoleData = ConsoleData {
+                                            authcode: "0".to_string(),
+                                            data: message.data,
+                                            server: "unknown".into(),
+                                            channel: "stdout".into(),
+                                            message: "console".into(),
+                                        };
+                                        return Some((console_data, raw_stream));
+                                    },
+                                    Err(e) => {
+                                        eprintln!("{:#?}", e);
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+                *self.interface.console_out.lock().await = Some(stream.boxed());
+                let _ = self.interface.active_event.send_replace(ConsoleEvent::Starting);
+                Ok(())
+            }
+            Err(e) => {
+                println!("{:#?}", e);
+                Err("error".into())
+            }
+        }
+    }
+}
+
 
 //
 

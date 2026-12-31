@@ -30,8 +30,8 @@ pub struct Settings {
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]
 pub struct ServerMetadata {
-    start_keyword: Option<String>,
-    stop_keyword: Option<String>,
+    pub(crate) start_keyword: Option<String>,
+    pub(crate) stop_keyword: Option<String>,
 }
 
 #[derive(Clone, Default, Debug, Deserialize, Serialize)]

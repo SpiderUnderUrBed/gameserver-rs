@@ -19,6 +19,7 @@ use tonic::Streaming;
 use crate::Status;
 use crate::connect_server_handler;
 use crate::create_server_handler;
+use crate::database::databasespec;
 use crate::start_server_handler;
 use crate::SimpleMessage;
 use crate::transport::node_transport::proto::CpResponse;
@@ -144,31 +145,26 @@ impl ServerEdit for Connection {
     type StartStream = ReceiverStream<Result<ServerMessage, tonic::Status>>;
     type CreateStream = ReceiverStream<Result<ServerMessage, tonic::Status>>;
     type OpenStream = ReceiverStream<Result<ServerMessage, tonic::Status>>;
+    type InitStream = ReceiverStream<Result<ServerMessage, tonic::Status>>;
 
     async fn create(
         &self,
         request: tonic::Request<proto::CreateServerRequest>,
     ) -> std::result::Result<tonic::Response<Self::CreateStream>, tonic::Status> {
-        // //let inner = request.into_inner();
+        let inner = request.into_inner();
         let (tx, rx) = mpsc::channel(32);
 
         let create_server_request = CreateServerRequest { 
-            servername: todo!(), 
-            provider: todo!(), 
-            providertype: todo!(), 
-            location: todo!(), 
-            sandbox: todo!(), 
-            create: todo!(),
-            node: todo!(), 
-            server_metadata: todo!() 
+            servername: inner.servername, 
+            provider: inner.provider, 
+            providertype: inner.providertype, 
+            location: inner.location, 
+            sandbox: inner.sandbox, 
+            create: inner.create,
+            node: inner.node, 
+            server_metadata: inner.server_metadata
+                .map(|metadata| databasespec::ServerMetadata::from_proto(metadata))
         };
-            // common: IncomingMessageWithMetadata {
-            //     metadata: request.get_ref().clone().metadata.unwrap().into(),
-            //     message: "create_server".to_string(),
-            //     message_type: "command".to_string(),
-            //     authcode: "0".to_string(),
-            // },
-
         
         let raw_stream = create_server_handler(&self.state.clone(), create_server_request, "unknown".into()).await
                         .map_err(|_| tonic::Status::internal("failed to create server"))?;
@@ -313,6 +309,13 @@ impl ServerEdit for Connection {
 
         Ok(tonic::Response::new(ReceiverStream::new(rx)))
     }
+
+    async fn init(
+        &self,
+        request: tonic::Request<proto::InitServerRequest>,
+    ) -> std::result::Result<tonic::Response<Self::InitStream>, tonic::Status> {
+        todo!()
+    }
 }
 
 #[tonic::async_trait]
@@ -367,13 +370,6 @@ impl ServerManage for Connection {
         //                         .map_err(|_| tonic::Status::internal("Error getting the server state"))?;
 
         // Ok(tonic::Response::new(state_response.into()))
-        todo!()
-    }
-
-    async fn init(
-        &self,
-        request: tonic::Request<proto::InitServerRequest>,
-    ) -> std::result::Result<tonic::Response<proto::InitServerResponse>, tonic::Status> {
         todo!()
     }
 }
@@ -683,6 +679,15 @@ trait FromProto<T> {
 trait IntoTonicResponse<T> {
     fn into_tonic_response(self) -> tonic::Response<T>;
 }
+impl FromProto<proto::ServerMetadata> for databasespec::ServerMetadata {
+    fn from_proto(value: proto::ServerMetadata) -> Self {
+        databasespec::ServerMetadata {
+            start_keyword: value.start_keyword,
+            stop_keyword: value.stop_keyword
+        }
+    }
+}
+
 impl FromProto<tonic::Request<proto::LsRequest>> for general_networked_filesystem::core::LsRequest {
     fn from_proto(value: tonic::Request<proto::LsRequest>) -> Self {
         general_networked_filesystem::core::LsRequest {

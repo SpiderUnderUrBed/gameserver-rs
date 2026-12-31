@@ -19,7 +19,7 @@ export const UserSchema = v.object({
 	user_type: v.string()
 });
 
-interface User extends v.InferOutput<typeof UserSchema> {}
+export interface User extends v.InferOutput<typeof UserSchema> {}
 
 export interface FullUser extends User {
 	settings: UserSettings;

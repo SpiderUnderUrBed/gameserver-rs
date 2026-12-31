@@ -506,11 +506,16 @@ impl RequestByteExecutable for SetServerRequest {
 #[async_trait]
 #[typetag::serde(name = "init_server")]
 #[dyn_structural::register]
-impl RequestByteExecutable for InitServerRequest {
-    async fn execute(&self, state: Arc<AppState>, addr: String) -> Vec<u8> {
-        serde_json::to_vec(&init_server_handler(&state, self.clone(), addr).await).unwrap()
+impl RequestStreamExecutable for InitServerRequest {
+    async fn execute_stream(
+        &self,
+        state: Arc<AppState>,
+        addr: String,
+    ) -> Result<StreamResponse<String>, ErrorResponse> {
+        init_server_handler(&state, self.clone(), addr).await
     }
 }
+
 
 #[async_trait]
 #[typetag::serde(name = "delete_server")]

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { serverConsole } from '../../../lib/stores/serverConsoleStore.svelte';
+	import { serversStore } from '../../../lib/stores/serversStore.svelte';
 	import ConsolePanel from '../../../components/dashboard/ConsolePanel.svelte';
 	import TopBar from '../../../components/dashboard/TopBar.svelte';
 	import { type Settings, SettingsStore } from '../../../lib/stores/settingsStore.svelte';
@@ -89,7 +90,7 @@
 	let nodes: NodeData[] = $state([]);
 	
 	let selectedNodeName = $state('');
-	let selectedServerName = $state(serverConsole.selectedServer ?? '');
+	let selectedServerName = $state(serversStore.selectedServer ?? '');
 
 	let nodeName = $state('');
 	let nodeIp = $state('');
@@ -130,12 +131,18 @@
 				(<HTMLFormElement>event.target).reset();
 			});
 		}
-		fetchServers();
-		
+		fetchServers();	
 	};
+
+	const submitInitServer = async (event: SubmitEvent) => {
+		if ((<HTMLButtonElement | null>event.submitter)?.value !== 'cancel') {
+			await serversStore.initServer();
+		}
+	}
+
 	const configureServer = async (event: SubmitEvent) => {
 		if ((<HTMLButtonElement | null>event.submitter)?.value === 'cancel') return;
-			await serverConsole.setServer(selectedServerName);
+			await serversStore.setServer(selectedServerName);
 	}
 	const deleteNode = async (event: SubmitEvent) => {
 		if ((<HTMLButtonElement | null>event.submitter)?.value !== 'cancel') {
@@ -379,7 +386,17 @@
 		</div>
 	</form>
 </dialog>
-
+<dialog id="init-server-dialog" class="modal">
+	<form onsubmit={submitInitServer} method="dialog" class="modal-box">
+		<h3 class="text-lg font-bold">Init Server</h3>
+		<div class="modal-action">
+			<button class="btn btn-ghost btn-error" type="submit" value="cancel" formnovalidate>
+				Cancel
+			</button>
+			<button class="btn btn-primary" type="submit">Initialize</button>
+		</div>
+	</form>
+</dialog>
 <dialog open={$showServerDialog} id="configure-server-dialog" class="modal">
 	<form
 		onsubmit={configureServer}
@@ -389,7 +406,7 @@
 		<h3 class="font-semibold text-lg">Configure Server</h3>
 
 		<div class="p-4">
-			<p>Current server: {serverConsole.selectedServer ?? 'none'}</p>
+			<p>Current server: {serversStore.selectedServer ?? 'none'}</p>
 			<br>
 			<label for="servers_selection"><p>Select server:</p></label>
 			<select id="servers_selection" bind:value={selectedServerName}>

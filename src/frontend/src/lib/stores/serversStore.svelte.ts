@@ -4,10 +4,32 @@ export interface Server {
 	servername: string;
 }
 
+export interface ServerMetadata {
+	start_keyword: null | string,
+	stop_keyword: null | string
+}
+
+export interface FullServer {
+	servername: string;
+	provider: string;
+	providertype: string;
+	location: string;
+	sandbox: boolean;
+	created: boolean,
+	node: string; 
+	server_metadata: ServerMetadata
+}
 export class ServersStore {
 	public servers = $state<Server[]>([]);
+	public selectedServer = $state<string | undefined>();
 	public loading = $state(false);
 	public error = $state<string | null>(null);
+
+	public init(basePath = '') {
+		this.getOwnServer().then((server) => {
+			this.selectedServer = server?.servername;
+		});
+	}
 
 	public async fetchServers() {
 		this.loading = true;
@@ -45,12 +67,61 @@ export class ServersStore {
 					node,
 					sandbox,
 					create,
-					server_metadata: null
+					server_metadata: {}
 				}
 			});
 			await this.fetchServers();
 		} catch (err) {
 			this.error = 'Failed to add server';
+			console.error(err);
+		}
+	}
+
+	public async setServer(servername: string){
+		try {
+			let response = await httpClient.post(`/api/setserver`, {
+				json: {
+					element: {
+						kind: "String",
+						data: servername
+					},
+					jwt: "",
+					require_auth: true
+
+				}
+			});
+			if (response.ok) {
+				this.selectedServer = servername;
+			}
+		} catch (e) {
+			console.error(e);
+		}
+	}
+
+	public async fetchOwnServer(){
+		this.getOwnServer().then((server) => {
+			this.selectedServer = server?.servername;
+		})
+	}
+
+	public async getOwnServer(): Promise<FullServer | undefined> {
+		try {
+			return await httpClient.post('/api/getserver', { 
+				json: { 
+					element: ""
+				} 
+			}).json<FullServer>();
+		} catch (err) {
+			this.error = 'Failed to get own server';
+			console.error(err);
+		}
+	}
+
+	public async initServer() {
+		try {
+			await httpClient.post('/api/initserver');
+		} catch (err){
+			this.error = 'Failed to init server';
 			console.error(err);
 		}
 	}

@@ -23,12 +23,18 @@ pub struct CreateServer {
     pub sandbox: bool,
     pub create: bool,
     pub node: String,
-    pub server_metadata: Option<ServerMetadata>,
+    pub server_metadata: ServerMetadata,
 }
 
 pub struct CreateServerRequest {
     // pub metadata: MetadataTypes,
     pub details: CreateServer,
+    pub(crate) interface: ConsoleInterface
+}
+
+
+pub struct InitServerRequest {
+    pub servername: String,
     pub(crate) interface: ConsoleInterface
 }
 

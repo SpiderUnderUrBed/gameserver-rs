@@ -1,5 +1,7 @@
 <script lang="ts">
+	import type { Writable } from 'svelte/store';
 	import { serverConsole, type ConsoleData } from '../../lib/stores/serverConsoleStore.svelte';
+	import { serversStore } from '../../lib/stores/serversStore.svelte';
 	import { SettingsStore } from '../../lib/stores/settingsStore.svelte';
 
 	import Status from './Status.svelte';
@@ -8,6 +10,19 @@
 	let settings = new SettingsStore();
 
 	let consoleActive = $state<ConsoleData | undefined>(undefined);
+
+	let showInit = $state<boolean>(false);
+
+	let status = $state<'up' | 'down' | 'unknown'>('unknown');
+
+	(async () => {
+		serverConsole.getStatusEvent('server-process').then((status_event) => {
+			status_event.subscribe((current_status) => {
+				console.log(current_status);
+				status = current_status;
+			})
+		});
+	})
 
 	const dialogSetting = $derived(settings.currentSettings.show_server_console_running_dialog);
 
@@ -37,11 +52,30 @@
 		})
 	})
 
+	$effect(() => {
+		serversStore.selectedServer;
+		status;
+
+		console.log('refetching');
+		serversStore.getOwnServer().then((server) => {
+			if (server !== undefined){
+				if (server.created){
+					showInit = false;
+				} else {
+					showInit = true;
+				}
+			}
+		})
+	})
+
 	// onMount(() => {
 	// 	(async () => {
 	// 		consoleActive = await serverConsole.consoleActive();
 	// 	})();
 	// })
+
+
+
 </script>
 
 <div class="bg-base-100 flex flex-col rounded p-2 gap-2">
@@ -52,6 +86,11 @@
 			data-tip="Server Status"
 			class="tooltip p-4"
 		/>
+
+		{#if showInit}
+			<button class="btn" commandfor="init-server-dialog" command="show-modal">Init Server</button
+			>
+		{/if}
 
 		<button class="btn" commandfor="create-server-dialog" command="show-modal">Create Server</button
 		>
