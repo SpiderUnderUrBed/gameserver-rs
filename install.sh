@@ -8,7 +8,7 @@ NODE_SERVICE_NAME="gameserver-rs-node"
 MAIN_BINARY_NAME="$MAIN_SERVICE_NAME"
 NODE_BINARY_NAME="$NODE_SERVICE_NAME"
 LOCAL_RUST="$PWD/.rust"
-REQUIRED_RUST_VERSION="1.88.0"
+REQUIRED_RUST_VERSION="1.93.0"
 
 echo "What would you like to do?"
 echo "  1) Install"
@@ -19,6 +19,15 @@ MODE_SELECTION="${MODE_SELECTION:-1}"
 read -rp "Project build flags (passed to cargo build, leave blank for none): " CARGO_BUILD_FLAGS
 CARGO_FEATURE_ARGS=()
 [ -n "$CARGO_BUILD_FLAGS" ] && read -ra CARGO_FEATURE_ARGS <<< "$CARGO_BUILD_FLAGS"
+
+read -rp "Override Rust version (default $REQUIRED_RUST_VERSION)? [y/N]: " OVERRIDE_RUST
+if [[ "$OVERRIDE_RUST" =~ ^[Yy]$ ]]; then
+    read -rp "Rust version (e.g. 1.97.1): " RUST_VERSION_INPUT
+    REQUIRED_RUST_VERSION="${RUST_VERSION_INPUT:-$REQUIRED_RUST_VERSION}"
+fi
+
+# Takes priority over directory overrides and rust-toolchain.toml
+export RUSTUP_TOOLCHAIN="$REQUIRED_RUST_VERSION"
 
 ensure_cargo() {
     if [ -d "$LOCAL_RUST" ]; then
@@ -31,6 +40,9 @@ ensure_cargo() {
         export PATH="$LOCAL_RUST/bin:$PATH"
     fi
     command -v cargo >/dev/null 2>&1 || { echo "Cargo installation failed"; exit 1; }
+    if command -v rustup >/dev/null 2>&1; then
+        rustup toolchain install "$REQUIRED_RUST_VERSION" --profile minimal
+    fi
 }
 
 update_unit() {
