@@ -9,6 +9,8 @@ MAIN_BINARY_NAME="$MAIN_SERVICE_NAME"
 NODE_BINARY_NAME="$NODE_SERVICE_NAME"
 LOCAL_RUST="$PWD/.rust"
 REQUIRED_RUST_VERSION="1.93.0"
+MIN_PROTOC_VERSION="3.15.0"
+PROTOC_INSTALL_VERSION="29.3"
 
 echo "What would you like to do?"
 echo "  1) Install"
@@ -29,6 +31,46 @@ fi
 # Takes priority over directory overrides and rust-toolchain.toml
 export RUSTUP_TOOLCHAIN="$REQUIRED_RUST_VERSION"
 
+ensure_protoc() {
+    local protoc_bin="${PROTOC:-protoc}"
+    local current=""
+    if command -v "$protoc_bin" >/dev/null 2>&1; then
+        current=$("$protoc_bin" --version | awk '{print $2}')
+    fi
+
+    if [ -n "$current" ] && [ "$(printf '%s\n' "$MIN_PROTOC_VERSION" "$current" | sort -V | head -n1)" = "$MIN_PROTOC_VERSION" ]; then
+        return
+    fi
+
+    echo "protoc $MIN_PROTOC_VERSION or newer is needed, found: ${current:-none}"
+    read -rp "Install protoc $PROTOC_INSTALL_VERSION to /usr/local? [Y/n]: " INSTALL_PROTOC
+    if [[ ! "${INSTALL_PROTOC:-Y}" =~ ^[Yy]$ ]]; then
+        echo "Warning: continuing without it, gRPC builds may fail"
+        return
+    fi
+
+    local arch
+    case "$(uname -m)" in
+        x86_64)  arch="x86_64" ;;
+        aarch64) arch="aarch_64" ;;
+        *) echo "No protoc download set up for $(uname -m), install it manually"; exit 1 ;;
+    esac
+
+    if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+        sudo apt-get update
+        sudo apt-get install -y curl unzip
+    fi
+
+    local tmp
+    tmp=$(mktemp -d)
+    curl -fL -o "$tmp/protoc.zip" \
+        "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_INSTALL_VERSION/protoc-$PROTOC_INSTALL_VERSION-linux-$arch.zip"
+    sudo unzip -o "$tmp/protoc.zip" -d /usr/local bin/protoc 'include/*'
+    rm -rf "$tmp"
+
+    export PROTOC="/usr/local/bin/protoc"
+}
+
 ensure_cargo() {
     if [ -d "$LOCAL_RUST" ]; then
         export PATH="$LOCAL_RUST/bin:$PATH"
@@ -43,6 +85,7 @@ ensure_cargo() {
     if command -v rustup >/dev/null 2>&1; then
         rustup toolchain install "$REQUIRED_RUST_VERSION" --profile minimal
     fi
+    ensure_protoc
 }
 
 update_unit() {
