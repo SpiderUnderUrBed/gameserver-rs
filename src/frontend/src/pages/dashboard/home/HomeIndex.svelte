@@ -489,7 +489,7 @@
 		method="dialog"
 		class="modal-box"
 	>
-		<h3 class="font-semibold text-lg">Switch server's node</h3>
+		<h3 class="font-semibold text-lg">Switch node</h3>
 
 		<div class="p-4 fieldset">
 			<label class="label" for="node_name">Node name</label>

@@ -3,11 +3,18 @@ import { httpClient } from '../utils/http';
 export interface Node {
 	nodename: string;
 }
+
+type NodeTimestamps = {
+	servers_last_modified: string
+}
 type NodeData = {
 	nodename: string;
 	ip: string;
 	nodetype?: string;
-	nodestatus?: { kind: string; data: unknown };
+	node_enabled?: { kind: string; data: unknown };
+	servers: string[],
+	timestamps: NodeTimestamps,
+	k8s_type: string
 };
 
 export class NodesStore {
@@ -21,8 +28,8 @@ export class NodesStore {
 		try {
 			const response = await httpClient
 				.get('/api/nodes')
-				.json<{ list: { kind: string; data: Node[] } }>();
-			this.nodes = response.list.data;
+				.json<{ list: Node[] }>();
+			this.nodes = response.list;
 		} catch (err) {
 			this.error = 'Failed to fetch nodes';
 			console.error(err);

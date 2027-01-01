@@ -12,12 +12,19 @@ export type ServerStatusMode = 'node' | 'server-keyword' | 'server-process';
 
 type ConsoleEntry = { type: 'input' | 'output'; text: string; count: number };
 
+type NodeTimestamps = {
+	servers_last_modified: string
+}
 type NodeData = {
 	nodename: string;
 	ip: string;
 	nodetype?: string;
-	nodestatus?: { kind: string; data: unknown };
+	node_enabled?: { kind: string; data: unknown };
+	servers: string[],
+	timestamps: NodeTimestamps,
+	k8s_type: string
 };
+
 type ServerData = {
 	servername: string
 	provider: string,
@@ -139,13 +146,13 @@ export class ServerConsoleState {
 
 	public async fetchNodes() : Promise<NodeData[]> {
 		try {
-			const resp = await httpClient.get(`/api/nodes`).json<{ list?: { data: NodeData[] } }>();
-			let node_list = resp.list?.data ?? [];
+			const resp = await httpClient.get(`/api/nodes`).json<{ list?: NodeData[] }>();
+			let node_list = resp.list ?? [];
 			let current_node = await this.getCurrentNode();
 			if (current_node !== undefined) {
 				node_list.push(current_node);
 			}
-			this.nodes = resp.list?.data ?? [];
+			this.nodes = resp.list ?? [];
 			return this.nodes;
 		} catch (err) {
 			console.error('fetchNodes error', err);

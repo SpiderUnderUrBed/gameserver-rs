@@ -3947,7 +3947,7 @@ async fn get_nodes(
     headers: HeaderMap,
     auth_session: AuthSession,
 ) -> impl IntoResponse {
-    let mut state = arc_state.load();
+    let state = arc_state.load();
 
     let authorized = authorize(&state, auth_session, headers, vec!["manager".to_string()]).await;
     if !authorized {
