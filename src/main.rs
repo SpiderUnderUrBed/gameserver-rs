@@ -849,6 +849,7 @@ async fn spawn_server_background_tasks(
 }
 
 async fn establish_connection(
+    name_option: Option<String>,
     arc_state: Arc<ArcSwap<AppState>>,
     url: String,
     end_if_timeout: bool,
@@ -856,9 +857,16 @@ async fn establish_connection(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let handler = connect_to_server(arc_state.clone(), url.clone(), end_if_timeout).await?;
 
-    let server_name_request = ServernameRequest { ip: url.clone() };
     let mut state: AppState = (*arc_state.load_full()).clone();
-    let name = server_name_request.custom_node_transport(&state, &handler).await.unwrap();
+
+    let name = {
+        if let Some(name) = name_option {
+            name
+        } else {
+            let server_name_request = ServernameRequest { ip: url.clone() };
+            server_name_request.custom_node_transport(&state, &handler).await.unwrap()
+        }
+    };
 
     let node_with_connection = NodeWithConn { 
         name: name.clone(), 
@@ -1397,7 +1405,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 println!("Creating a new connection");
 
                 let connect_to_server_result =
-                    establish_connection(inner_state, node_url, true).await;
+                    establish_connection(None, inner_state, node_url, true).await;
                 
                 if let Err(_) = connect_to_server_result {
                     eprintln!("got an error connecting to server");
@@ -3934,7 +3942,7 @@ async fn change_node(
         }
     }
 
-    if let Err(e) = establish_connection(arc_state, node.ip, true).await{
+    if let Err(e) = establish_connection(Some(node.nodename), arc_state, node.ip, true).await{
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
 
