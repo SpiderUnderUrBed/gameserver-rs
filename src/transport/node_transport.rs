@@ -2,7 +2,7 @@
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, sink::Unfold, stream};
-use general_networked_filesystem::core::{DirectoryResponse, FileRequest, LsRequest};
+use networked_filesystem::core::{DirectoryResponse, FileRequest, LsRequest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
@@ -1300,7 +1300,7 @@ impl Drop for BytesFilterMethodGuard {
 }
 
 impl FileUploadRequest {
-    pub fn new(file: general_networked_filesystem::wrapper::FileRequest) -> FileUploadRequest {
+    pub fn new(file: networked_filesystem::wrapper::FileRequest) -> FileUploadRequest {
         FileUploadRequest {
             file
         }
@@ -1455,7 +1455,7 @@ impl StreamTransportable for FileDownloadRequest {
 }
 
 impl FileDownloadRequest {
-    pub fn new(file: general_networked_filesystem::wrapper::FileRequest, task_end: Arc<CancellationToken>) -> FileDownloadRequest {
+    pub fn new(file: networked_filesystem::wrapper::FileRequest, task_end: Arc<CancellationToken>) -> FileDownloadRequest {
         FileDownloadRequest {
             file,
             task_end

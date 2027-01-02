@@ -131,12 +131,12 @@ pub struct RemoteFile {
 }
 
 pub struct FileUploadRequest {
-    pub(crate) file: general_networked_filesystem::wrapper::FileRequest,
+    pub(crate) file: networked_filesystem::wrapper::FileRequest,
 }
 
 
 pub struct FileDownloadRequest {
-    pub(crate) file: general_networked_filesystem::wrapper::FileRequest,
+    pub(crate) file: networked_filesystem::wrapper::FileRequest,
     pub(crate) task_end: Arc<CancellationToken>
 }
 

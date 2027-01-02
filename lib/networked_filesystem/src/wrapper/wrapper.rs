@@ -1,12 +1,12 @@
 use std::{any::Any, sync::Arc};
-use networked_filesystem::ErrorFrame;
-use networked_filesystem::{AcknowlageFrame, Codec, EofFrame, FileFrame, LocalState, Operation, RemoteFileSystem, StreamableFileSystemErrors, chain::ChainBuilder};
-use networked_filesystem::flume_delmited_v1::flume_delimited::{FlumeFile, TcpFsBidirectional};
+use networked_filesystem_core::ErrorFrame;
+use networked_filesystem_core::{AcknowlageFrame, Codec, EofFrame, FileFrame, LocalState, Operation, RemoteFileSystem, StreamableFileSystemErrors, chain::ChainBuilder};
+use networked_filesystem_core::flume_delmited_v1::flume_delimited::{FlumeFile, TcpFsBidirectional};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 use crate::core::FileOperations;
 
-pub use networked_filesystem::Direction;
+pub use networked_filesystem_core::Direction;
 
 #[derive(Debug)]
 pub enum FilesystemErrors {

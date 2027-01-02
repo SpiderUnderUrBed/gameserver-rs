@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 use std::sync::Arc;
-pub use networked_filesystem::*;
+pub use networked_filesystem_core::*;
 use serde::Deserialize;
 use serde::Serialize;
 use std::error::Error;

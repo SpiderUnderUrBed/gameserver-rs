@@ -13,8 +13,8 @@ use crate::{
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use futures_util::{Stream, StreamExt, stream};
-use general_networked_filesystem::core::{FsItem, LsRequest};
-use general_networked_filesystem::core::DirectoryResponse;
+use networked_filesystem::core::{FsItem, LsRequest};
+use networked_filesystem::core::DirectoryResponse;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::{
@@ -1030,7 +1030,7 @@ impl StreamTransportable for FileUploadRequest {
 }
 
 impl FileUploadRequest {
-    pub fn new(file: general_networked_filesystem::wrapper::FileRequest) -> FileUploadRequest {
+    pub fn new(file: networked_filesystem::wrapper::FileRequest) -> FileUploadRequest {
         FileUploadRequest {
             file
         }
@@ -1080,7 +1080,7 @@ impl StreamTransportable for FileDownloadRequest {
 }
 
 impl FileDownloadRequest {
-    pub fn new(file: general_networked_filesystem::wrapper::FileRequest, task_end: Arc<CancellationToken>) -> FileDownloadRequest {
+    pub fn new(file: networked_filesystem::wrapper::FileRequest, task_end: Arc<CancellationToken>) -> FileDownloadRequest {
         FileDownloadRequest {
             file,
             task_end,

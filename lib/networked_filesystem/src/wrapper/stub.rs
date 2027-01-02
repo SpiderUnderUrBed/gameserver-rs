@@ -1,5 +1,5 @@
 
-use networked_filesystem::StreamableFileSystemErrors;
+use networked_filesystem_core::StreamableFileSystemErrors;
 use std::{any::Any, sync::Arc};
 use tokio::sync::Notify;
 use tokio::sync::Mutex;

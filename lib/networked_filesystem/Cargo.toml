@@ -1,11 +1,11 @@
 [package]
-name = "general_networked_filesystem"
+name = "networked_filesystem_wrapper"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
 flume = "0.12.0"
-networked_filesystem = { path = "./networked_filesystem/networked_filesystem_core" }
+networked_filesystem_core = { package = "tcp_fs_poc", path = "networked_filesystem_core" }
 serde = "1.0.229"
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["full"] }

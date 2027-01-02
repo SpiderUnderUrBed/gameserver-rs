@@ -1,6 +1,6 @@
 use dashmap::DashMap;
-use general_networked_filesystem::core::flume_delmited_v1::flume_delimited::{FlumeFile, TcpFsBidirectional};
-use general_networked_filesystem::wrapper::FileSystemHandler;
+use networked_filesystem::core::flume_delmited_v1::flume_delimited::{FlumeFile, TcpFsBidirectional};
+use networked_filesystem::wrapper::FileSystemHandler;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -11,8 +11,8 @@ use tokio::sync::RwLock;
 use crate::transport::node_transport_spec::{ConnectServerRequest, CpRequest, InitServerRequest, MvRequest, ServerStateUpdatesRequest, UnzipRequest, ZipRequest};
 use crate::{AppState, ErrorResponse, StreamResponse, connect_server_handler, create_server_handler, init_server_handler, server_state_updates_handler, start_server_handler};
 use async_trait::async_trait;
-use general_networked_filesystem::core::chain::ChainBuilder;
-use general_networked_filesystem::core::{
+use networked_filesystem::core::chain::ChainBuilder;
+use networked_filesystem::core::{
     AcknowlageFrame, Direction, DrainFrame, EofFrame, ErrorFrame, FileFrame, FileHandleStatus, FileRequestExecutable, FrameCommons, LocalState, SetFrame, SrcAndDest, WithDelims,
 };
 
@@ -539,7 +539,7 @@ impl RequestByteExecutable for StopServerRequest {
 #[typetag::serde(name = "mv")]
 impl RequestByteExecutable for MvRequest {
     async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
-        let request = general_networked_filesystem::core::MvRequest {
+        let request = networked_filesystem::core::MvRequest {
                 common: SrcAndDest { 
                     src: self.common.src.clone(), 
                     dest: self.common.dest.clone()
@@ -558,7 +558,7 @@ impl RequestByteExecutable for MvRequest {
 #[typetag::serde(name = "cp")]
 impl RequestByteExecutable for CpRequest {
     async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
-        let request = general_networked_filesystem::core::CpRequest {
+        let request = networked_filesystem::core::CpRequest {
                 common: SrcAndDest { 
                     src: self.common.src.clone(), 
                     dest: self.common.dest.clone()
@@ -577,7 +577,7 @@ impl RequestByteExecutable for CpRequest {
 #[typetag::serde(name = "zip")]
 impl RequestByteExecutable for ZipRequest {
     async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
-        let request = general_networked_filesystem::core::ZipRequest {
+        let request = networked_filesystem::core::ZipRequest {
                 common: SrcAndDest { 
                     src: self.common.src.clone(), 
                     dest: self.common.dest.clone()
@@ -596,7 +596,7 @@ impl RequestByteExecutable for ZipRequest {
 #[typetag::serde(name = "unzip")]
 impl RequestByteExecutable for UnzipRequest {
     async fn execute(&self, _state: Arc<AppState>, _addr: String) -> Vec<u8> {
-        let request = general_networked_filesystem::core::MvRequest {
+        let request = networked_filesystem::core::MvRequest {
                 common: SrcAndDest { 
                     src: self.common.src.clone(), 
                     dest: self.common.dest.clone()

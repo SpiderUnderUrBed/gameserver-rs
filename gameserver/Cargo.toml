@@ -24,7 +24,7 @@ nix = { version = "0.31.2", features = ["user"] }
 libc = "0.2.183"
 base64 = "0.22.1"
 sqlx = { version = "0.8.6", optional = true, features = ["postgres", "runtime-tokio", "runtime-tokio-native-tls"] }
-general_networked_filesystem = { path = "../lib/general_networked_filesystem" }
+networked_filesystem = { package = "networked_filesystem_wrapper", path = "../lib/networked_filesystem", default-features = false }
 tokio-util = "0.7.18"
 tonic = { version = "0.14.6", optional = true }
 prost = { version = "0.14.4", optional = true }
@@ -60,5 +60,6 @@ grpc_experimental = [
     "prost",
     "tonic-prost-build",
     "tonic-prost",
-    "prost-types"
+    "prost-types",
+    "networked_filesystem/stub"
 ]

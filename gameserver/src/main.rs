@@ -59,13 +59,13 @@ use std::net::SocketAddr;
 use tokio::sync::broadcast;
 
 #[cfg(not(feature = "grpc_experimental"))]
-use general_networked_filesystem::core::Direction;
+use networked_filesystem::core::Direction;
 
 #[cfg(not(feature = "grpc_experimental"))]
-use general_networked_filesystem::core::FileOperations;
+use networked_filesystem::core::FileOperations;
 
 #[cfg(not(feature = "grpc_experimental"))]
-use general_networked_filesystem::wrapper::FileSystemHandler;
+use networked_filesystem::wrapper::FileSystemHandler;
 
 #[cfg(not(feature = "grpc_experimental"))]
 use crate::transport::node_transport::RequestByteExecutable;

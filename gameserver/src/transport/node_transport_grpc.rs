@@ -1,11 +1,11 @@
 use futures::future::pending;
 use futures::Stream;
 use futures::StreamExt;
-use general_networked_filesystem::core::DirectoryResponse;
-use general_networked_filesystem::core::FileOperations;
-use general_networked_filesystem::core::FileRequestExecutable;
-use general_networked_filesystem::core::SizeResponse;
-use general_networked_filesystem::core::SrcAndDest;
+use networked_filesystem::core::DirectoryResponse;
+use networked_filesystem::core::FileOperations;
+use networked_filesystem::core::FileRequestExecutable;
+use networked_filesystem::core::SizeResponse;
+use networked_filesystem::core::SrcAndDest;
 use std::fs::OpenOptions;
 use std::fs::File;
 use std::io::BufReader;
@@ -400,7 +400,7 @@ impl FilesystemManage for Connection {
         request: tonic::Request<proto::LsRequest>,
     ) -> std::result::Result<tonic::Response<proto::LsResponse>, tonic::Status> {
         // let state = self.router.lock().await.get_state_mut();
-        let fs_request = general_networked_filesystem::core::LsRequest::from_proto(request);
+        let fs_request = networked_filesystem::core::LsRequest::from_proto(request);
         let resp = fs_request
             .execute()
             .map_err(|e| tonic::Status::internal("Error executing file request"))?;
@@ -411,7 +411,7 @@ impl FilesystemManage for Connection {
         request: tonic::Request<proto::CanonicalizeRequest>,
     ) -> std::result::Result<tonic::Response<proto::CanonicalizeResponse>, tonic::Status> {
         let fs_request =
-            general_networked_filesystem::core::CannonolizeRequest::from_proto(request);
+            networked_filesystem::core::CannonolizeRequest::from_proto(request);
         let resp = fs_request
             .execute()
             .map_err(|e| tonic::Status::internal("Error executing file request"))?;
@@ -421,7 +421,7 @@ impl FilesystemManage for Connection {
         &self,
         request: tonic::Request<proto::SizeRequest>,
     ) -> std::result::Result<tonic::Response<proto::SizeResponse>, tonic::Status> {
-        let fs_request = general_networked_filesystem::core::SizeRequest::from_proto(request);
+        let fs_request = networked_filesystem::core::SizeRequest::from_proto(request);
         let resp = fs_request
             .execute()
             .map_err(|e| tonic::Status::internal("Error executing file request"))?;
@@ -512,7 +512,7 @@ impl FilesystemManage for Connection {
     ) -> std::result::Result<tonic::Response<proto::MvResponse>, tonic::Status> {
         let inner_request = request.into_inner();
         let fs_request =
-            general_networked_filesystem::core::MvRequest {
+            networked_filesystem::core::MvRequest {
                 common: SrcAndDest {
                     src: inner_request.src.clone(),
                     dest: inner_request.dest.clone()
@@ -530,7 +530,7 @@ impl FilesystemManage for Connection {
     ) -> std::result::Result<tonic::Response<proto::CpResponse>, tonic::Status> {
         let inner_request = request.into_inner();
         let fs_request =
-            general_networked_filesystem::core::CpRequest {
+            networked_filesystem::core::CpRequest {
                 common: SrcAndDest {
                     src: inner_request.src.clone(),
                     dest: inner_request.dest.clone()
@@ -548,7 +548,7 @@ impl FilesystemManage for Connection {
     ) -> std::result::Result<tonic::Response<proto::UnzipResponse>, tonic::Status> {
         let inner_request = request.into_inner();
         let fs_request =
-            general_networked_filesystem::core::UnzipRequest {
+            networked_filesystem::core::UnzipRequest {
                 common: SrcAndDest {
                     src: inner_request.src.clone(),
                     dest: inner_request.dest.clone()
@@ -566,7 +566,7 @@ impl FilesystemManage for Connection {
     ) -> std::result::Result<tonic::Response<proto::ZipResponse>, tonic::Status> {
         let inner_request = request.into_inner();
         let fs_request =
-            general_networked_filesystem::core::ZipRequest {
+            networked_filesystem::core::ZipRequest {
                 common: SrcAndDest {
                     src: inner_request.src.clone(),
                     dest: inner_request.dest.clone()
@@ -688,9 +688,9 @@ impl FromProto<proto::ServerMetadata> for databasespec::ServerMetadata {
     }
 }
 
-impl FromProto<tonic::Request<proto::LsRequest>> for general_networked_filesystem::core::LsRequest {
+impl FromProto<tonic::Request<proto::LsRequest>> for networked_filesystem::core::LsRequest {
     fn from_proto(value: tonic::Request<proto::LsRequest>) -> Self {
-        general_networked_filesystem::core::LsRequest {
+        networked_filesystem::core::LsRequest {
             id: 0,
             location: value.get_ref().location.clone(),
         }
@@ -711,17 +711,17 @@ impl IntoTonicResponse<proto::LsResponse> for DirectoryResponse {
     }
 }
 impl FromProto<tonic::Request<proto::CanonicalizeRequest>>
-    for general_networked_filesystem::core::CannonolizeRequest
+    for networked_filesystem::core::CannonolizeRequest
 {
     fn from_proto(value: tonic::Request<proto::CanonicalizeRequest>) -> Self {
-        general_networked_filesystem::core::CannonolizeRequest {
+        networked_filesystem::core::CannonolizeRequest {
             id: 0,
             path: value.get_ref().path.clone(),
         }
     }
 }
 impl IntoTonicResponse<proto::CanonicalizeResponse>
-    for general_networked_filesystem::core::CannonolizeResponse
+    for networked_filesystem::core::CannonolizeResponse
 {
     fn into_tonic_response(self) -> tonic::Response<proto::CanonicalizeResponse> {
         tonic::Response::new(proto::CanonicalizeResponse {
@@ -731,10 +731,10 @@ impl IntoTonicResponse<proto::CanonicalizeResponse>
 }
 
 impl FromProto<tonic::Request<proto::SizeRequest>>
-    for general_networked_filesystem::core::SizeRequest
+    for networked_filesystem::core::SizeRequest
 {
     fn from_proto(value: tonic::Request<proto::SizeRequest>) -> Self {
-        general_networked_filesystem::core::SizeRequest {
+        networked_filesystem::core::SizeRequest {
             id: 0,
             location: value.get_ref().location.clone(),
         }
